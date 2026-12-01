@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>mzxstock · A股龙头首阴量化选股与回测终端</title>
   <meta name="description" content="跟随资金与情绪的A股龙头首阴量化选股扫描器、K线/分时形态标注与历史回测调优看板" />
-  <link rel="stylesheet" href="/static/styles.css?v=2" />
+  <link rel="stylesheet" href="/static/styles.css?v=3" />
 </head>
 <body>
   <header class="topbar">
@@ -13,7 +13,7 @@
       <span class="brand-mark">MZX</span>
       <div class="brand-text">
         <h1>mzxstock · 龙头首阴终端</h1>
-        <span class="brand-sub">跟随钱与情绪 · 3–5日轮动周期</span>
+        <span class="brand-sub">跟随钱与情绪 · 3–5日轮动周期 · 腾讯实时行情</span>
       </div>
     </div>
 
@@ -24,10 +24,6 @@
     </nav>
 
     <div class="topbar-actions">
-      <div class="source-switch" role="group" aria-label="数据源切换">
-        <button class="src-btn active" data-source="live" id="src-live">腾讯实时行情</button>
-        <button class="src-btn" data-source="sample" id="src-sample">内置样本库</button>
-      </div>
       <form class="quick-search" id="quick-search-form">
         <input type="text" id="symbol-input" placeholder="输入6位代码查K线..." maxlength="6" />
         <button type="submit" id="btn-search-symbol">查股</button>
@@ -409,6 +405,6 @@
     </main>
   </div>
 
-  <script src="/static/app.js?v=2"></script>
+  <script src="/static/app.js?v=3"></script>
 </body>
 </html>
