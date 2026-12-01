@@ -46,10 +46,10 @@ class TencentProvider:
         if raw.startswith(("sh", "sz", "bj")):
             return raw
         code = cls._clean_symbol(raw)
-        if code.startswith(("6", "9")):
-            return f"sh{code}"
         if code.startswith(("8", "4", "92")):
             return f"bj{code}"
+        if code.startswith(("6", "9")):
+            return f"sh{code}"
         return f"sz{code}"
 
     def _cache_path(self, key: str) -> Path:
@@ -152,10 +152,10 @@ class TencentProvider:
             return pd.DataFrame(cached)
 
         url = (
-            "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
+            "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/fqkline/get"
             f"?param={tx_code},day,,,{days},qfq"
         )
-        r = self.session.get(url, timeout=8)
+        r = requests.get(url, headers=self.HEADERS, timeout=8)
         r.raise_for_status()
         payload = r.json()
         stock_data = payload.get("data", {}).get(tx_code, {})
@@ -186,6 +186,21 @@ class TencentProvider:
         df["pct_chg"] = df["pct_chg"].round(2)
         self._write_cache(cache_key, df.to_dict(orient="records"))
         return df
+
+    def get_stock_name(self, symbol: str) -> str:
+        """Fetch real-time Chinese stock name via qt.gtimg.cn."""
+        tx_code = self._to_tx_code(symbol)
+        try:
+            r = self.session.get(f"https://qt.gtimg.cn/q={tx_code}", timeout=5)
+            r.raise_for_status()
+            text = r.text
+            if '="' in text:
+                parts = text.split('="', 1)[1].split("~")
+                if len(parts) > 2 and parts[1].strip():
+                    return parts[1].strip()
+        except Exception:
+            pass
+        return self._clean_symbol(symbol)
 
     def get_intraday(self, symbol: str) -> dict:
         """Fetch real-time 1-minute intraday ticks from Tencent Finance."""

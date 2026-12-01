@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 from collections import defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import os
 from pathlib import Path
 import re
@@ -131,14 +132,18 @@ def _load_dataset_pool(source: Literal["sample", "live"], top_n: int):
             try:
                 hot = provider.get_hot_stocks(top_n=top_n)
                 pool = []
-                for s in hot:
-                    try:
-                        df = provider.get_kline(s.symbol, days=90)
-                        if not df.empty:
-                            pool.append((s.symbol, s.name, s.sector, s.hot_rank, df))
-                    except Exception:
-                        continue
+                with ThreadPoolExecutor(max_workers=10) as ex:
+                    fut_map = {ex.submit(provider.get_kline, s.symbol, 90): s for s in hot}
+                    for fut in as_completed(fut_map):
+                        s = fut_map[fut]
+                        try:
+                            df = fut.result()
+                            if not df.empty:
+                                pool.append((s.symbol, s.name, s.sector, s.hot_rank, df))
+                        except Exception:
+                            continue
                 if pool:
+                    pool.sort(key=lambda x: x[3] or 999)
                     return pool, actual_source, notice
             except Exception as exc:
                 errors.append(f"{label}: {exc}")
@@ -236,7 +241,9 @@ def api_stock_detail(symbol: str, req: StockDetailRequest):
             except Exception as exc:
                 last_exc = exc
         if df is not None:
-            name = name or code
+            if not name or name == code:
+                name = _tencent_provider.get_stock_name(code)
+            sector = sector or "A股实时"
         else:
             sample_meta = {s.symbol: s for s in _sample_provider.get_hot_stocks(100)}
             if code in sample_meta:

@@ -199,7 +199,7 @@ function renderScanTable() {
   });
 }
 
-async function loadStockDetail(symbol, name = "", sector = "", hotRank = null) {
+async function loadStockDetail(symbol, name = "", sector = "", hotRank = null, sourceOverride = null) {
   state.selectedSymbol = symbol;
   renderScanTable();
   try {
@@ -207,7 +207,7 @@ async function loadStockDetail(symbol, name = "", sector = "", hotRank = null) {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        source: state.source,
+        source: sourceOverride || state.source,
         strategy: readStrategyParams(),
         name,
         sector,
@@ -226,6 +226,21 @@ async function loadStockDetail(symbol, name = "", sector = "", hotRank = null) {
     const a = payload.analysis;
     $("detail-title").textContent = `${a.name} (${a.symbol})`;
     $("detail-meta").innerHTML = `${escHtml(a.sector || "A股")} · 最新 ${a.latest_close.toFixed(2)} (${fmtPct(a.latest_pct_chg)}) · ${badgeForStatus(a.status, a.status_label)}`;
+
+    const lastBar = payload.bars?.[payload.bars.length - 1];
+    if (lastBar) {
+      const pctCls = lastBar.pct_chg >= 0 ? "text-up" : "text-down";
+      $("kline-hud").innerHTML = `
+        <span><strong>${escHtml(lastBar.date)}</strong></span>
+        <span>开 ${lastBar.open.toFixed(2)}</span>
+        <span>高 ${lastBar.high.toFixed(2)}</span>
+        <span>低 ${lastBar.low.toFixed(2)}</span>
+        <span>收 ${lastBar.close.toFixed(2)}</span>
+        <span class="${pctCls}">${lastBar.pct_chg >= 0 ? "+" : ""}${lastBar.pct_chg.toFixed(2)}%</span>
+        <span>振幅 ${lastBar.amplitude_pct.toFixed(2)}%</span>
+        <span>量比 ${lastBar.vol_ratio.toFixed(2)}x</span>
+      `;
+    }
 
     const reasons = a.signal?.reasons?.length
       ? a.signal.reasons
@@ -886,12 +901,17 @@ function initEvents() {
     }
   });
 
-  // Quick symbol search
+  // Quick symbol search (always query real-time Tencent/AKShare data)
   $("quick-search-form").addEventListener("submit", (e) => {
     e.preventDefault();
     const sym = $("symbol-input").value.trim();
-    if (!sym) return;
-    loadStockDetail(sym);
+    if (!/^\d{6}$/.test(sym)) {
+      showNotice("请输入完整的6位数字A股代码，例如 002086 或 600410");
+      return;
+    }
+    showNotice("");
+    $("tab-screener").click();
+    loadStockDetail(sym, "", "", null, "live");
   });
 
   // Backtest buttons
