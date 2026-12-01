@@ -152,7 +152,10 @@ class AKShareProvider:
 
         end_dt = datetime.now()
         start_dt = end_dt - timedelta(days=int(days * 1.8) + 20)
-        df = ak.stock_zh_a_hist(
+        hist_fn = getattr(ak, "stock_zh_a_hist_em", None) or getattr(ak, "stock_zh_a_hist", None)
+        if hist_fn is None:
+            raise RuntimeError("当前 akshare 版本缺少 stock_zh_a_hist_em / stock_zh_a_hist 接口")
+        df = hist_fn(
             symbol=code,
             period="daily",
             start_date=start_dt.strftime("%Y%m%d"),

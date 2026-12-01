@@ -132,6 +132,7 @@ def _load_dataset_pool(source: Literal["sample", "live"], top_n: int):
             try:
                 hot = provider.get_hot_stocks(top_n=top_n)
                 pool = []
+                kline_err: Optional[str] = None
                 with ThreadPoolExecutor(max_workers=3) as ex:
                     fut_map = {ex.submit(provider.get_kline, s.symbol, 90): s for s in hot}
                     for fut in as_completed(fut_map):
@@ -140,15 +141,18 @@ def _load_dataset_pool(source: Literal["sample", "live"], top_n: int):
                             df = fut.result()
                             if not df.empty:
                                 pool.append((s.symbol, s.name, s.sector, s.hot_rank, df))
-                        except Exception:
+                        except Exception as exc:
+                            if kline_err is None:
+                                kline_err = f"{s.symbol}: {exc}"
                             continue
                 if pool:
                     pool.sort(key=lambda x: x[3] or 999)
                     return pool, actual_source, notice
+                errors.append(f"{label} K线为空({kline_err or '无数据'})")
             except Exception as exc:
                 errors.append(f"{label}: {exc}")
-        notice = f"实时行情接口暂不可达（{'; '.join(errors)}），已自动回退至内置样本库。"
-        actual_source = "sample"
+        notice = f"实时行情拉取失败（{' | '.join(errors)}）"
+        return [], actual_source, notice
 
     hot_sample = _sample_provider.get_hot_stocks(top_n=top_n)
     pool = [
@@ -231,31 +235,22 @@ def api_stock_detail(symbol: str, req: StockDetailRequest):
         df = _sample_provider.get_kline(code)
     else:
         df = None
-        last_exc = None
-        for provider in (_tencent_provider, _akshare_provider):
+        errs: list[str] = []
+        for label, provider in (("腾讯财经", _tencent_provider), ("AKShare", _akshare_provider)):
             try:
                 cand = provider.get_kline(code, days=90)
                 if not cand.empty:
                     df = cand
                     break
+                errs.append(f"{label}: 返回空K线")
             except Exception as exc:
-                last_exc = exc
+                errs.append(f"{label}: {exc}")
         if df is not None:
             if not name or name == code:
                 name = _tencent_provider.get_stock_name(code)
             sector = sector or "A股实时"
         else:
-            sample_meta = {s.symbol: s for s in _sample_provider.get_hot_stocks(100)}
-            if code in sample_meta:
-                meta = sample_meta[code]
-                name = name or meta.name
-                sector = sector or meta.sector
-                hot_rank = hot_rank or meta.hot_rank
-                df = _sample_provider.get_kline(code)
-                actual_source = "sample"
-                notice = f"实时K线拉取失败({last_exc})，已展示内置样本。"
-            else:
-                raise HTTPException(status_code=502, detail=f"拉取 {code} 实时K线失败: {last_exc}")
+            raise HTTPException(status_code=502, detail=f"拉取 {code} 实时K线失败: {' | '.join(errs)}")
 
     analysis, enriched = analyze_stock(
         df,
