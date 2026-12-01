@@ -179,47 +179,165 @@ class TencentProvider:
         self._write_cache(cache_key, [s.__dict__ for s in merged])
         return merged
 
+    @classmethod
+    def _to_yahoo_symbol(cls, symbol: str) -> str:
+        code = cls._clean_symbol(symbol)
+        if code.startswith(("6", "9")) and not code.startswith("92"):
+            return f"{code}.SS"
+        if code.startswith(("8", "4", "92")):
+            return f"{code}.BJ"
+        return f"{code}.SZ"
+
+    def _get_kline_yahoo(self, symbol: str, days: int = 60) -> pd.DataFrame:
+        """Fetch real-time A-share daily OHLCV from Yahoo Finance v8 (reliable on AWS/overseas)."""
+        ys = self._to_yahoo_symbol(symbol)
+        rng = "6mo" if days > 65 else "3mo"
+        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{ys}?range={rng}&interval=1d"
+        r = self._gentle_get(url, timeout=8)
+        payload = r.json()
+        results = payload.get("chart", {}).get("result") or []
+        if not results:
+            return pd.DataFrame()
+        res = results[0]
+        timestamps = res.get("timestamp") or []
+        quotes = (res.get("indicators", {}).get("quote") or [{}])[0]
+        opens = quotes.get("open") or []
+        highs = quotes.get("high") or []
+        lows = quotes.get("low") or []
+        closes = quotes.get("close") or []
+        vols = quotes.get("volume") or []
+
+        rows = []
+        seen_dates: set[str] = set()
+        for ts, o, h, l, c, v in zip(timestamps, opens, highs, lows, closes, vols):
+            if o is None or h is None or l is None or c is None:
+                continue
+            dt_str = datetime.fromtimestamp(ts, _CST).strftime("%Y-%m-%d")
+            if dt_str in seen_dates:
+                # Replace with latest intraday-updated bar for same trading day
+                rows[-1] = {
+                    "date": dt_str,
+                    "open": round(float(o), 2),
+                    "high": round(float(h), 2),
+                    "low": round(float(l), 2),
+                    "close": round(float(c), 2),
+                    "volume": float(v or 0.0),
+                }
+                continue
+            seen_dates.add(dt_str)
+            rows.append(
+                {
+                    "date": dt_str,
+                    "open": round(float(o), 2),
+                    "high": round(float(h), 2),
+                    "low": round(float(l), 2),
+                    "close": round(float(c), 2),
+                    "volume": float(v or 0.0),
+                }
+            )
+        if not rows:
+            return pd.DataFrame()
+        df = pd.DataFrame(rows).tail(days).reset_index(drop=True)
+        df["pct_chg"] = (df["close"].pct_change().fillna(0.0) * 100.0).round(2)
+        return df
+
+    def _get_intraday_yahoo(self, symbol: str) -> dict:
+        """Fetch real-time 1-minute intraday ticks from Yahoo Finance v8."""
+        ys = self._to_yahoo_symbol(symbol)
+        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{ys}?range=1d&interval=1m"
+        r = self._gentle_get(url, timeout=8)
+        payload = r.json()
+        results = payload.get("chart", {}).get("result") or []
+        if not results:
+            return {"symbol": self._clean_symbol(symbol), "date": "", "prev_close": 0.0, "ticks": []}
+        res = results[0]
+        meta = res.get("meta") or {}
+        prev_close = float(meta.get("chartPreviousClose") or meta.get("previousClose") or 0.0)
+        timestamps = res.get("timestamp") or []
+        quotes = (res.get("indicators", {}).get("quote") or [{}])[0]
+        closes = quotes.get("close") or []
+        vols = quotes.get("volume") or []
+
+        ticks = []
+        trade_date = ""
+        cum_pv = 0.0
+        cum_v = 0.0
+        for ts, c, v in zip(timestamps, closes, vols):
+            if c is None:
+                continue
+            dt = datetime.fromtimestamp(ts, _CST)
+            trade_date = dt.strftime("%Y-%m-%d")
+            px = round(float(c), 2)
+            vol = float(v or 0.0)
+            if prev_close <= 0:
+                prev_close = px
+            cum_pv += px * max(1.0, vol)
+            cum_v += max(1.0, vol)
+            avg_px = round(cum_pv / cum_v, 2)
+            ticks.append(
+                {
+                    "time": dt.strftime("%H:%M"),
+                    "price": px,
+                    "avg_price": avg_px,
+                    "volume": int(vol),
+                    "pct_chg": round((px - prev_close) / prev_close * 100.0, 2),
+                }
+            )
+        return {
+            "symbol": self._clean_symbol(symbol),
+            "date": trade_date,
+            "prev_close": round(prev_close, 2),
+            "ticks": ticks,
+        }
+
     def get_kline(self, symbol: str, days: int = 60) -> pd.DataFrame:
-        """Fetch forward-adjusted (qfq) daily OHLCV K-line from Tencent Finance."""
+        """Fetch forward-adjusted daily OHLCV K-line (Tencent primary, Yahoo Finance automatic fallback)."""
         tx_code = self._to_tx_code(symbol)
         cache_key = f"kline_{tx_code}_{days}"
         cached = self._read_cache(cache_key)
         if isinstance(cached, list) and cached:
             return pd.DataFrame(cached)
 
-        url = (
-            "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/fqkline/get"
-            f"?param={tx_code},day,,,{days},qfq"
-        )
-        r = self._gentle_get(url, timeout=8)
-        payload = r.json()
-        stock_data = payload.get("data", {}).get(tx_code, {})
-        raw_bars = stock_data.get("qfqday") or stock_data.get("day") or []
-        if not raw_bars:
-            return pd.DataFrame()
+        df = pd.DataFrame()
+        # Skip Tencent ifzqgtimg if it recently returned 501 WAF on this host IP
+        if time.monotonic() >= getattr(self, "_ifzq_blocked_until", 0.0):
+            try:
+                url = (
+                    "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/fqkline/get"
+                    f"?param={tx_code},day,,,{days},qfq"
+                )
+                r = self._gentle_get(url, timeout=8)
+                payload = r.json()
+                stock_data = payload.get("data", {}).get(tx_code, {})
+                raw_bars = stock_data.get("qfqday") or stock_data.get("day") or []
+                rows = []
+                for item in raw_bars:
+                    if len(item) < 6:
+                        continue
+                    rows.append(
+                        {
+                            "date": str(item[0]),
+                            "open": float(item[1]),
+                            "close": float(item[2]),
+                            "high": float(item[3]),
+                            "low": float(item[4]),
+                            "volume": float(item[5]),
+                        }
+                    )
+                if rows:
+                    df = pd.DataFrame(rows)
+                    df["pct_chg"] = (df["close"].pct_change().fillna(0.0) * 100.0).round(2)
+            except requests.HTTPError as exc:
+                if exc.response is not None and exc.response.status_code in (403, 501):
+                    self._ifzq_blocked_until = time.monotonic() + 1800.0
+            except Exception:
+                pass
 
-        # Tencent format: [date, open, close, high, low, volume, ...]
-        rows = []
-        for item in raw_bars:
-            if len(item) < 6:
-                continue
-            rows.append(
-                {
-                    "date": str(item[0]),
-                    "open": float(item[1]),
-                    "close": float(item[2]),
-                    "high": float(item[3]),
-                    "low": float(item[4]),
-                    "volume": float(item[5]),
-                }
-            )
-        df = pd.DataFrame(rows)
         if df.empty:
-            return df
+            df = self._get_kline_yahoo(symbol, days=days)
 
-        df["pct_chg"] = df["close"].pct_change().fillna(0.0) * 100.0
-        df["pct_chg"] = df["pct_chg"].round(2)
-        self._write_cache(cache_key, df.to_dict(orient="records"))
+        if not df.empty:
+            self._write_cache(cache_key, df.to_dict(orient="records"))
         return df
 
     def get_stock_name(self, symbol: str) -> str:
@@ -237,59 +355,73 @@ class TencentProvider:
         return self._clean_symbol(symbol)
 
     def get_intraday(self, symbol: str) -> dict:
-        """Fetch real-time 1-minute intraday ticks from Tencent Finance."""
+        """Fetch real-time 1-minute intraday ticks (Tencent primary, Yahoo Finance automatic fallback)."""
         tx_code = self._to_tx_code(symbol)
         cache_key = f"intraday_{tx_code}"
         cached = self._read_cache(cache_key, intraday=True)
         if isinstance(cached, dict) and cached.get("ticks"):
             return cached
 
-        url = f"https://proxy.finance.qq.com/ifzqgtimg/appstock/app/minute/query?code={tx_code}"
-        r = self._gentle_get(url, timeout=8)
-        payload = r.json()
-        stock_data = payload.get("data", {}).get(tx_code, {})
-        min_info = stock_data.get("data", {})
-        raw_lines = min_info.get("data", [])
-        trade_date = str(min_info.get("date", ""))
-        if len(trade_date) == 8:
-            trade_date = f"{trade_date[:4]}-{trade_date[4:6]}-{trade_date[6:]}"
+        result = {"symbol": self._clean_symbol(symbol), "date": "", "prev_close": 0.0, "ticks": []}
+        if time.monotonic() >= getattr(self, "_ifzq_blocked_until", 0.0):
+            try:
+                url = f"https://proxy.finance.qq.com/ifzqgtimg/appstock/app/minute/query?code={tx_code}"
+                r = self._gentle_get(url, timeout=8)
+                payload = r.json()
+                stock_data = payload.get("data", {}).get(tx_code, {})
+                min_info = stock_data.get("data", {})
+                raw_lines = min_info.get("data", [])
+                trade_date = str(min_info.get("date", ""))
+                if len(trade_date) == 8:
+                    trade_date = f"{trade_date[:4]}-{trade_date[4:6]}-{trade_date[6:]}"
 
-        qt = stock_data.get("qt", {}).get(tx_code, [])
-        prev_close = float(qt[4]) if len(qt) > 4 and qt[4] else 0.0
+                qt = stock_data.get("qt", {}).get(tx_code, [])
+                prev_close = float(qt[4]) if len(qt) > 4 and qt[4] else 0.0
 
-        ticks = []
-        prev_cum_vol = 0.0
-        for line in raw_lines:
-            parts = str(line).split()
-            if len(parts) < 4:
-                continue
-            t_raw, px_s, cum_vol_s, cum_amt_s = parts[0], parts[1], parts[2], parts[3]
-            px = float(px_s)
-            cum_vol = float(cum_vol_s)
-            cum_amt = float(cum_amt_s)
-            bar_vol = max(0.0, cum_vol - prev_cum_vol)
-            prev_cum_vol = cum_vol
-            # Tencent volume is in lots (手 = 100 shares)
-            avg_px = round(cum_amt / (cum_vol * 100.0), 2) if cum_vol > 0 else px
-            if prev_close <= 0:
-                prev_close = px
-            t_fmt = f"{t_raw[:2]}:{t_raw[2:]}" if len(t_raw) == 4 else t_raw
-            ticks.append(
-                {
-                    "time": t_fmt,
-                    "price": round(px, 2),
-                    "avg_price": avg_px,
-                    "volume": int(bar_vol),
-                    "pct_chg": round((px - prev_close) / prev_close * 100.0, 2),
-                }
-            )
+                ticks = []
+                prev_cum_vol = 0.0
+                for line in raw_lines:
+                    parts = str(line).split()
+                    if len(parts) < 4:
+                        continue
+                    t_raw, px_s, cum_vol_s, cum_amt_s = parts[0], parts[1], parts[2], parts[3]
+                    px = float(px_s)
+                    cum_vol = float(cum_vol_s)
+                    cum_amt = float(cum_amt_s)
+                    bar_vol = max(0.0, cum_vol - prev_cum_vol)
+                    prev_cum_vol = cum_vol
+                    avg_px = round(cum_amt / (cum_vol * 100.0), 2) if cum_vol > 0 else px
+                    if prev_close <= 0:
+                        prev_close = px
+                    t_fmt = f"{t_raw[:2]}:{t_raw[2:]}" if len(t_raw) == 4 else t_raw
+                    ticks.append(
+                        {
+                            "time": t_fmt,
+                            "price": round(px, 2),
+                            "avg_price": avg_px,
+                            "volume": int(bar_vol),
+                            "pct_chg": round((px - prev_close) / prev_close * 100.0, 2),
+                        }
+                    )
+                if ticks:
+                    result = {
+                        "symbol": self._clean_symbol(symbol),
+                        "date": trade_date,
+                        "prev_close": round(prev_close, 2),
+                        "ticks": ticks,
+                    }
+            except requests.HTTPError as exc:
+                if exc.response is not None and exc.response.status_code in (403, 501):
+                    self._ifzq_blocked_until = time.monotonic() + 1800.0
+            except Exception:
+                pass
 
-        result = {
-            "symbol": self._clean_symbol(symbol),
-            "date": trade_date,
-            "prev_close": round(prev_close, 2),
-            "ticks": ticks,
-        }
-        if ticks:
+        if not result.get("ticks"):
+            try:
+                result = self._get_intraday_yahoo(symbol)
+            except Exception:
+                pass
+
+        if result.get("ticks"):
             self._write_cache(cache_key, result)
         return result
