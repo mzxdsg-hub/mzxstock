@@ -27,14 +27,17 @@ else
     exit 1
   fi
 
-  # Ensure venv module is available on Debian/Ubuntu
-  if ! "${PYTHON_BIN}" -m venv --help >/dev/null 2>&1; then
+  # Ensure ensurepip/venv is available on Debian/Ubuntu (venv --help succeeds even without ensurepip)
+  if ! "${PYTHON_BIN}" -c "import ensurepip" >/dev/null 2>&1; then
     if command -v apt-get >/dev/null 2>&1; then
-      sudo apt-get update -y && sudo apt-get install -y python3-venv python3-pip
+      echo "正在安装 python3-venv..."
+      PY_VER="$("${PYTHON_BIN}" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
+      sudo apt-get update -y && sudo apt-get install -y "python${PY_VER}-venv" python3-venv python3-pip
     fi
   fi
 
   cd "${APP_DIR}"
+  rm -rf .venv
   "${PYTHON_BIN}" -m venv .venv
   .venv/bin/pip install --upgrade pip -q
   .venv/bin/pip install -r requirements.txt -q
