@@ -71,6 +71,8 @@ def test_fastapi_endpoints():
     assert r_detail.status_code == 200
     detail = r_detail.json()
     assert detail["analysis"]["status"] == "BUY_SIGNAL"
+    assert detail["profile"]["region"] == "山东"
+    assert detail["profile"]["float_mcap"] > 0
     assert len(detail["bars"]) > 20
     assert len(detail["intraday"]["ticks"]) > 50
 

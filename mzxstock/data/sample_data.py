@@ -189,6 +189,21 @@ class SampleDataProvider:
     def get_kline(self, symbol: str) -> pd.DataFrame:
         return self._kline_cache[symbol].copy()
 
+    def get_stock_profile(self, symbol: str) -> dict:
+        meta = next((s for s in self._stocks if s.symbol == symbol), None)
+        if not meta:
+            return {"symbol": symbol, "industry": "", "sub_industry": "", "region": "", "concepts": [], "float_mcap": 0.0, "total_mcap": 0.0, "turnover_rate": 0.0}
+        return {
+            "symbol": symbol,
+            "industry": meta.sector.split("/")[0],
+            "sub_industry": meta.sector,
+            "region": "山东" if symbol == "002086" else "国内",
+            "concepts": [meta.sector, "人气股", "题材股"],
+            "float_mcap": 52.0 if symbol == "002086" else 85.0,
+            "total_mcap": 68.0 if symbol == "002086" else 110.0,
+            "turnover_rate": 11.2,
+        }
+
     def get_intraday(self, symbol: str, bar_idx: int | None = None) -> dict:
         df = self._kline_cache[symbol]
         idx = (len(df) - 1) if bar_idx is None else max(1, min(len(df) - 1, bar_idx))

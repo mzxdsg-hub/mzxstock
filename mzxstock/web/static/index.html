@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>mzxstock · A股龙头首阴量化选股与回测终端</title>
   <meta name="description" content="跟随资金与情绪的A股龙头首阴量化选股扫描器、K线/分时形态标注与历史回测调优看板" />
-  <link rel="stylesheet" href="/static/styles.css?v=3" />
+  <link rel="stylesheet" href="/static/styles.css?v=4" />
 </head>
 <body>
   <header class="topbar">
@@ -42,82 +42,88 @@
       </div>
 
       <div class="param-group">
-        <div class="param-group-title">选龙池 &amp; 起点放量</div>
-        <label class="param-item">
+        <div class="param-group-title">选龙池 &amp; 起点放量 (支持滑块或手输)</div>
+        <div class="param-item">
           <div class="param-row">
             <span>人气排行前 N 名</span>
-            <strong id="val-hot_rank_top_n">30</strong>
+            <span class="num-unit"><input type="number" class="param-num" id="num-hot_rank_top_n" min="5" max="100" step="1" value="30" />名</span>
           </div>
-          <input type="range" id="p-hot_rank_top_n" min="10" max="50" step="5" value="30" />
-        </label>
+          <input type="range" id="p-hot_rank_top_n" min="5" max="100" step="5" value="30" />
+        </div>
 
-        <label class="param-item">
+        <div class="param-item">
           <div class="param-row">
             <span>起点回看交易日</span>
-            <strong id="val-origin_lookback_days">30 天</strong>
+            <span class="num-unit"><input type="number" class="param-num" id="num-origin_lookback_days" min="10" max="60" step="1" value="30" />天</span>
           </div>
-          <input type="range" id="p-origin_lookback_days" min="15" max="45" step="5" value="30" />
-        </label>
+          <input type="range" id="p-origin_lookback_days" min="10" max="60" step="5" value="30" />
+        </div>
 
-        <label class="param-item">
+        <div class="param-item">
           <div class="param-row">
             <span>起点最低量比</span>
-            <strong id="val-min_origin_vol_ratio">1.5x</strong>
+            <span class="num-unit"><input type="number" class="param-num" id="num-min_origin_vol_ratio" min="1.0" max="5.0" step="0.1" value="1.5" />x</span>
           </div>
-          <input type="range" id="p-min_origin_vol_ratio" min="1.1" max="2.5" step="0.1" value="1.5" />
-        </label>
+          <input type="range" id="p-min_origin_vol_ratio" min="1.0" max="5.0" step="0.1" value="1.5" />
+        </div>
 
-        <label class="param-item">
+        <div class="param-item">
           <div class="param-row">
             <span>起点最高量比(超过放弃)</span>
-            <strong id="val-max_origin_vol_ratio">3.0x</strong>
+            <span class="num-unit"><input type="number" class="param-num" id="num-max_origin_vol_ratio" min="1.5" max="8.0" step="0.1" value="3.0" />x</span>
           </div>
-          <input type="range" id="p-max_origin_vol_ratio" min="2.2" max="5.0" step="0.2" value="3.0" />
-        </label>
+          <input type="range" id="p-max_origin_vol_ratio" min="1.5" max="8.0" step="0.2" value="3.0" />
+        </div>
       </div>
 
       <div class="param-group">
         <div class="param-group-title">启动周期 &amp; 连板强度</div>
-        <label class="param-item">
+        <div class="param-item">
           <div class="param-row">
-            <span>单周期天数 / 最大周期数</span>
-            <strong id="val-cycle_combo">5天 × 2周期</strong>
+            <span>周期天数 × 周期数</span>
+            <span class="num-unit">
+              <input type="number" class="param-num compact" id="num-cycle_days" min="3" max="10" step="1" value="5" />天×
+              <input type="number" class="param-num compact" id="num-max_cycles" min="1" max="4" step="1" value="2" />
+            </span>
           </div>
           <div class="dual-range">
-            <input type="range" id="p-cycle_days" min="3" max="7" step="1" value="5" />
-            <input type="range" id="p-max_cycles" min="1" max="3" step="1" value="2" />
+            <input type="range" id="p-cycle_days" min="3" max="10" step="1" value="5" />
+            <input type="range" id="p-max_cycles" min="1" max="4" step="1" value="2" />
           </div>
-        </label>
+        </div>
 
-        <label class="param-item">
+        <div class="param-item">
           <div class="param-row">
             <span>最低连板数 (备选)</span>
-            <strong id="val-min_consecutive_limit_ups">2 板</strong>
+            <span class="num-unit"><input type="number" class="param-num" id="num-min_consecutive_limit_ups" min="2" max="5" step="1" value="2" />板</span>
           </div>
-          <input type="range" id="p-min_consecutive_limit_ups" min="2" max="4" step="1" value="2" />
-        </label>
+          <input type="range" id="p-min_consecutive_limit_ups" min="2" max="5" step="1" value="2" />
+        </div>
       </div>
 
       <div class="param-group">
         <div class="param-group-title">B点(龙头首阴)条件</div>
-        <label class="param-item">
+        <div class="param-item">
           <div class="param-row">
-            <span>买点窗口(相对启动首日)</span>
-            <strong id="val-buy_window">第4–7日</strong>
+            <span>买点窗口(相对启动)</span>
+            <span class="num-unit">
+              第<input type="number" class="param-num compact" id="num-buy_window_start" min="2" max="8" step="1" value="4" />–
+              <input type="number" class="param-num compact" id="num-buy_window_end" min="4" max="12" step="1" value="7" />日
+            </span>
           </div>
           <div class="dual-range">
-            <input type="range" id="p-buy_window_start" min="3" max="6" step="1" value="4" />
-            <input type="range" id="p-buy_window_end" min="5" max="10" step="1" value="7" />
+            <input type="range" id="p-buy_window_start" min="2" max="8" step="1" value="4" />
+            <input type="range" id="p-buy_window_end" min="4" max="12" step="1" value="7" />
           </div>
-        </label>
+        </div>
 
-        <label class="param-item">
+        <div class="param-item">
           <div class="param-row">
             <span>日内最低振幅</span>
-            <strong id="val-min_amplitude_pct">7.0%</strong>
+            <span class="num-unit"><input type="number" class="param-num" id="num-min_amplitude_pct" min="2.0" max="20.0" step="0.5" value="7.0" />%</span>
           </div>
-          <input type="range" id="p-min_amplitude_pct" min="4.0" max="14.0" step="0.5" value="7.0" />
-        </label>
+          <input type="range" id="p-min_amplitude_pct" min="2.0" max="20.0" step="0.5" value="7.0" />
+        </div>
 
         <label class="toggle-item">
           <input type="checkbox" id="p-require_below_zero_close" />
@@ -128,6 +134,14 @@
           <input type="checkbox" id="p-exclude_pure_one_word_boards" checked />
           <span>过滤明牌全程一字连板(如新华传媒)</span>
         </label>
+
+        <div class="param-item">
+          <div class="param-row">
+            <span>自定义题材/字辈高亮</span>
+            <span class="muted">逗号分隔</span>
+          </div>
+          <input type="text" class="param-text" id="p-custom_keywords" placeholder="如：羊,洋,阳,稀土,算力" maxlength="60" />
+        </div>
       </div>
 
       <button class="btn-primary full-width" id="btn-apply-scan">重新扫描选股</button>
@@ -204,8 +218,10 @@
               </div>
             </div>
 
+            <div class="profile-strip hidden" id="stock-profile-strip"></div>
+
             <div class="hud-bar" id="kline-hud">
-              悬停K线查看当日 开/高/低/收、涨跌幅、振幅与量比
+              悬停K线查看当日 开/高/低/收、涨跌幅、振幅、换手与量比
             </div>
 
             <div class="dual-charts">
@@ -214,10 +230,12 @@
               </div>
               <div class="intraday-wrap">
                 <div class="intraday-header">
-                  <span id="intraday-title">B点分时走势</span>
+                  <span id="intraday-title">分时走势</span>
                   <span id="intraday-sub" class="muted"></span>
                 </div>
-                <canvas id="intraday-canvas"></canvas>
+                <div class="intraday-canvas-box">
+                  <canvas id="intraday-canvas"></canvas>
+                </div>
               </div>
             </div>
 
@@ -405,6 +423,6 @@
     </main>
   </div>
 
-  <script src="/static/app.js?v=3"></script>
+  <script src="/static/app.js?v=4"></script>
 </body>
 </html>

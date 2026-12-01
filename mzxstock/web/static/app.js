@@ -40,23 +40,59 @@ function escHtml(val) {
     .replace(/'/g, "&#39;");
 }
 
+const PARAM_SPECS = {
+  hot_rank_top_n: { min: 5, max: 100, isInt: true },
+  origin_lookback_days: { min: 10, max: 60, isInt: true },
+  min_origin_vol_ratio: { min: 1.0, max: 5.0, isInt: false, decimals: 1 },
+  max_origin_vol_ratio: { min: 1.5, max: 8.0, isInt: false, decimals: 1 },
+  cycle_days: { min: 3, max: 10, isInt: true },
+  max_cycles: { min: 1, max: 4, isInt: true },
+  min_consecutive_limit_ups: { min: 2, max: 5, isInt: true },
+  buy_window_start: { min: 2, max: 8, isInt: true },
+  buy_window_end: { min: 4, max: 12, isInt: true },
+  min_amplitude_pct: { min: 2.0, max: 20.0, isInt: false, decimals: 1 },
+};
+
+function clampParam(key, rawVal) {
+  const spec = PARAM_SPECS[key];
+  let v = Number(rawVal);
+  if (!Number.isFinite(v)) v = DEFAULT_PARAMS[key];
+  v = Math.max(spec.min, Math.min(spec.max, v));
+  return spec.isInt ? Math.round(v) : Number(v.toFixed(spec.decimals ?? 1));
+}
+
+function getCustomKeywords() {
+  const raw = ($("p-custom_keywords")?.value || "").trim();
+  if (!raw) return [];
+  return raw
+    .split(/[,，、\s]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
 function readStrategyParams() {
-  const bStart = Number($("p-buy_window_start").value);
-  const bEnd = Math.max(bStart + 1, Number($("p-buy_window_end").value));
-  const minVol = Number($("p-min_origin_vol_ratio").value);
-  const maxVol = Math.max(minVol + 0.3, Number($("p-max_origin_vol_ratio").value));
+  const bStart = clampParam("buy_window_start", $("num-buy_window_start")?.value ?? $("p-buy_window_start").value);
+  const bEnd = Math.max(
+    bStart + 1,
+    clampParam("buy_window_end", $("num-buy_window_end")?.value ?? $("p-buy_window_end").value)
+  );
+  const minVol = clampParam("min_origin_vol_ratio", $("num-min_origin_vol_ratio")?.value ?? $("p-min_origin_vol_ratio").value);
+  const maxVol = Math.max(
+    Number((minVol + 0.3).toFixed(1)),
+    clampParam("max_origin_vol_ratio", $("num-max_origin_vol_ratio")?.value ?? $("p-max_origin_vol_ratio").value)
+  );
   return {
     ...DEFAULT_PARAMS,
-    hot_rank_top_n: Number($("p-hot_rank_top_n").value),
-    origin_lookback_days: Number($("p-origin_lookback_days").value),
+    hot_rank_top_n: clampParam("hot_rank_top_n", $("num-hot_rank_top_n")?.value ?? $("p-hot_rank_top_n").value),
+    origin_lookback_days: clampParam("origin_lookback_days", $("num-origin_lookback_days")?.value ?? $("p-origin_lookback_days").value),
     min_origin_vol_ratio: minVol,
     max_origin_vol_ratio: maxVol,
-    cycle_days: Number($("p-cycle_days").value),
-    max_cycles: Number($("p-max_cycles").value),
-    min_consecutive_limit_ups: Number($("p-min_consecutive_limit_ups").value),
+    cycle_days: clampParam("cycle_days", $("num-cycle_days")?.value ?? $("p-cycle_days").value),
+    max_cycles: clampParam("max_cycles", $("num-max_cycles")?.value ?? $("p-max_cycles").value),
+    min_consecutive_limit_ups: clampParam("min_consecutive_limit_ups", $("num-min_consecutive_limit_ups")?.value ?? $("p-min_consecutive_limit_ups").value),
     buy_window_start: bStart,
     buy_window_end: bEnd,
-    min_amplitude_pct: Number($("p-min_amplitude_pct").value),
+    min_amplitude_pct: clampParam("min_amplitude_pct", $("num-min_amplitude_pct")?.value ?? $("p-min_amplitude_pct").value),
     require_below_zero_close: $("p-require_below_zero_close").checked,
     exclude_pure_one_word_boards: $("p-exclude_pure_one_word_boards").checked,
   };
@@ -73,16 +109,15 @@ function readBacktestParams() {
   };
 }
 
-function syncParamLabels() {
-  const p = readStrategyParams();
-  $("val-hot_rank_top_n").textContent = `${p.hot_rank_top_n}`;
-  $("val-origin_lookback_days").textContent = `${p.origin_lookback_days} 天`;
-  $("val-min_origin_vol_ratio").textContent = `${p.min_origin_vol_ratio.toFixed(1)}x`;
-  $("val-max_origin_vol_ratio").textContent = `${p.max_origin_vol_ratio.toFixed(1)}x`;
-  $("val-cycle_combo").textContent = `${p.cycle_days}天 × ${p.max_cycles}周期`;
-  $("val-min_consecutive_limit_ups").textContent = `${p.min_consecutive_limit_ups} 板`;
-  $("val-buy_window").textContent = `第${p.buy_window_start}–${p.buy_window_end}日`;
-  $("val-min_amplitude_pct").textContent = `${p.min_amplitude_pct.toFixed(1)}%`;
+function syncParamLabels(fromSlider = true) {
+  for (const key of Object.keys(PARAM_SPECS)) {
+    const slider = $(`p-${key}`);
+    const numEl = $(`num-${key}`);
+    if (!slider || !numEl) continue;
+    const val = clampParam(key, fromSlider ? slider.value : numEl.value);
+    slider.value = val;
+    numEl.value = PARAM_SPECS[key].isInt ? String(val) : val.toFixed(PARAM_SPECS[key].decimals ?? 1);
+  }
 }
 
 function showNotice(msg) {
@@ -163,6 +198,7 @@ function renderScanTable() {
     return;
   }
 
+  const customKws = getCustomKeywords();
   tbody.innerHTML = filtered
     .map((item) => {
       const sig = item.signal;
@@ -171,12 +207,14 @@ function renderScanTable() {
       const score = sig && sig.score ? sig.score.toFixed(1) : "-";
       const pos = sig ? escHtml(sig.suggested_position) : "-";
       const selected = item.symbol === state.selectedSymbol ? "selected" : "";
+      const hitKw = customKws.find((kw) => item.name.includes(kw) || (item.sector || "").includes(kw));
+      const hitTag = hitKw ? `<span class="kw-hit-tag">${escHtml(hitKw)}</span>` : "";
       return `
         <tr class="${selected}" data-symbol="${escHtml(item.symbol)}" data-name="${escHtml(item.name)}" data-sector="${escHtml(item.sector || "")}" data-rank="${escHtml(item.hot_rank || "")}">
           <td class="muted">#${escHtml(item.hot_rank || "-")}</td>
           <td>
             <div class="stock-cell">
-              <span class="stock-name">${escHtml(item.name)}</span>
+              <span class="stock-name">${escHtml(item.name)}${hitTag}</span>
               <span class="stock-code">${escHtml(item.symbol)} · ${escHtml(item.sector || "A股")}</span>
             </div>
           </td>
@@ -197,6 +235,62 @@ function renderScanTable() {
       loadStockDetail(symbol, name, sector, rank ? Number(rank) : null);
     });
   });
+}
+
+function renderProfileStrip(profile, stockName = "") {
+  const el = $("stock-profile-strip");
+  if (!el) return;
+  if (!profile || (!profile.industry && !profile.concepts?.length && !profile.float_mcap && !profile.region)) {
+    el.classList.add("hidden");
+    el.innerHTML = "";
+    return;
+  }
+
+  const kws = getCustomKeywords();
+  const concepts = profile.concepts || [];
+  const nameHit = kws.filter((kw) => stockName.includes(kw));
+  const chips = [
+    ...nameHit.map((kw) => `<span class="concept-chip hit">字辈/命中:${escHtml(kw)}</span>`),
+    ...concepts.map((c) => {
+      const isHit = kws.some((kw) => c.includes(kw));
+      return `<span class="concept-chip ${isHit ? "hit" : ""}">${escHtml(c)}</span>`;
+    }),
+  ].join("");
+
+  const floatStr = profile.float_mcap > 0 ? `${profile.float_mcap.toFixed(1)}亿` : "--";
+  const trStr = profile.turnover_rate > 0 ? `${profile.turnover_rate.toFixed(2)}%` : "--";
+
+  el.innerHTML = `
+    <div class="profile-concepts-row">
+      <span class="profile-label">【概念题材】</span>
+      ${chips || '<span class="muted">暂无概念标签</span>'}
+    </div>
+    <div class="profile-meta-row">
+      <span class="profile-kv">【一级行业】<strong>${escHtml(profile.industry || "--")}</strong></span>
+      <span class="profile-kv">【细分行业】<strong>${escHtml(profile.sub_industry || "--")}</strong></span>
+      <span class="profile-kv">【流通市值】<strong>${floatStr}</strong></span>
+      <span class="profile-kv">【实时换手】<strong>${trStr}</strong></span>
+      <span class="profile-kv">【地域】<strong>${escHtml(profile.region || "--")}</strong></span>
+    </div>
+  `;
+  el.classList.remove("hidden");
+}
+
+function formatHudBar(b) {
+  const pctCls = b.pct_chg >= 0 ? "text-up" : "text-down";
+  const trHtml = b.turnover_rate > 0 ? `<span>换手 ${b.turnover_rate.toFixed(2)}%</span>` : "";
+  return `
+    <span><strong>${escHtml(b.date)}</strong></span>
+    <span>开 ${b.open.toFixed(2)}</span>
+    <span>高 ${b.high.toFixed(2)}</span>
+    <span>低 ${b.low.toFixed(2)}</span>
+    <span>收 ${b.close.toFixed(2)}</span>
+    <span class="${pctCls}">${b.pct_chg >= 0 ? "+" : ""}${b.pct_chg.toFixed(2)}%</span>
+    <span>振幅 ${b.amplitude_pct.toFixed(2)}%</span>
+    ${trHtml}
+    <span>量比 ${b.vol_ratio.toFixed(2)}x</span>
+    ${b.is_limit_up ? '<span class="text-amber">涨停</span>' : ""}
+  `;
 }
 
 async function loadStockDetail(symbol, name = "", sector = "", hotRank = null, sourceOverride = null) {
@@ -227,19 +321,11 @@ async function loadStockDetail(symbol, name = "", sector = "", hotRank = null, s
     $("detail-title").textContent = `${a.name} (${a.symbol})`;
     $("detail-meta").innerHTML = `${escHtml(a.sector || "A股")} · 最新 ${a.latest_close.toFixed(2)} (${fmtPct(a.latest_pct_chg)}) · ${badgeForStatus(a.status, a.status_label)}`;
 
+    renderProfileStrip(payload.profile, a.name);
+
     const lastBar = payload.bars?.[payload.bars.length - 1];
     if (lastBar) {
-      const pctCls = lastBar.pct_chg >= 0 ? "text-up" : "text-down";
-      $("kline-hud").innerHTML = `
-        <span><strong>${escHtml(lastBar.date)}</strong></span>
-        <span>开 ${lastBar.open.toFixed(2)}</span>
-        <span>高 ${lastBar.high.toFixed(2)}</span>
-        <span>低 ${lastBar.low.toFixed(2)}</span>
-        <span>收 ${lastBar.close.toFixed(2)}</span>
-        <span class="${pctCls}">${lastBar.pct_chg >= 0 ? "+" : ""}${lastBar.pct_chg.toFixed(2)}%</span>
-        <span>振幅 ${lastBar.amplitude_pct.toFixed(2)}%</span>
-        <span>量比 ${lastBar.vol_ratio.toFixed(2)}x</span>
-      `;
+      $("kline-hud").innerHTML = formatHudBar(lastBar);
     }
 
     const reasons = a.signal?.reasons?.length
@@ -259,12 +345,15 @@ async function loadStockDetail(symbol, name = "", sector = "", hotRank = null, s
    ============================================================ */
 function setupCanvas(canvas) {
   const dpr = window.devicePixelRatio || 1;
-  const rect = canvas.getBoundingClientRect();
-  canvas.width = Math.max(1, Math.floor(rect.width * dpr));
-  canvas.height = Math.max(1, Math.floor(rect.height * dpr));
+  const host = canvas.parentElement || canvas;
+  const rect = host.getBoundingClientRect();
+  const w = Math.max(1, Math.floor(rect.width));
+  const h = Math.max(1, Math.floor(rect.height));
+  canvas.width = Math.floor(w * dpr);
+  canvas.height = Math.floor(h * dpr);
   const ctx = canvas.getContext("2d");
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  return { ctx, w: rect.width, h: rect.height };
+  return { ctx, w, h };
 }
 
 function drawArrow(ctx, fromX, fromY, toX, toY, color, label, labelAbove = true) {
@@ -500,18 +589,7 @@ function renderKlineChart() {
     ctx.restore();
 
     const b = bars[state.hoverIdx];
-    const pctCls = b.pct_chg >= 0 ? "text-up" : "text-down";
-    $("kline-hud").innerHTML = `
-      <span><strong>${b.date}</strong></span>
-      <span>开 ${b.open.toFixed(2)}</span>
-      <span>高 ${b.high.toFixed(2)}</span>
-      <span>低 ${b.low.toFixed(2)}</span>
-      <span>收 ${b.close.toFixed(2)}</span>
-      <span class="${pctCls}">${b.pct_chg >= 0 ? "+" : ""}${b.pct_chg.toFixed(2)}%</span>
-      <span>振幅 ${b.amplitude_pct.toFixed(2)}%</span>
-      <span>量比 ${b.vol_ratio.toFixed(2)}x</span>
-      ${b.is_limit_up ? '<span class="text-amber">涨停</span>' : ""}
-    `;
+    $("kline-hud").innerHTML = formatHudBar(b);
   }
 }
 
@@ -872,25 +950,46 @@ function initEvents() {
     });
   });
 
-  // Sidebar parameter sliders
-  document.querySelectorAll(".sidebar input").forEach((el) => {
-    el.addEventListener("input", syncParamLabels);
+  // Sidebar sliders <-> custom editable number inputs bidirectional binding
+  for (const key of Object.keys(PARAM_SPECS)) {
+    const slider = $(`p-${key}`);
+    const numEl = $(`num-${key}`);
+    if (slider && numEl) {
+      slider.addEventListener("input", () => {
+        const val = clampParam(key, slider.value);
+        numEl.value = PARAM_SPECS[key].isInt ? String(val) : val.toFixed(PARAM_SPECS[key].decimals ?? 1);
+      });
+      numEl.addEventListener("change", () => {
+        const val = clampParam(key, numEl.value);
+        numEl.value = PARAM_SPECS[key].isInt ? String(val) : val.toFixed(PARAM_SPECS[key].decimals ?? 1);
+        slider.value = val;
+      });
+      numEl.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          numEl.blur();
+          runScan();
+        }
+      });
+    }
+  }
+
+  $("p-custom_keywords")?.addEventListener("input", () => {
+    renderScanTable();
+    if (state.detailPayload) {
+      renderProfileStrip(state.detailPayload.profile, state.detailPayload.analysis?.name || "");
+    }
   });
 
   $("btn-reset-params").addEventListener("click", () => {
-    $("p-hot_rank_top_n").value = DEFAULT_PARAMS.hot_rank_top_n;
-    $("p-origin_lookback_days").value = DEFAULT_PARAMS.origin_lookback_days;
-    $("p-min_origin_vol_ratio").value = DEFAULT_PARAMS.min_origin_vol_ratio;
-    $("p-max_origin_vol_ratio").value = DEFAULT_PARAMS.max_origin_vol_ratio;
-    $("p-cycle_days").value = DEFAULT_PARAMS.cycle_days;
-    $("p-max_cycles").value = DEFAULT_PARAMS.max_cycles;
-    $("p-min_consecutive_limit_ups").value = DEFAULT_PARAMS.min_consecutive_limit_ups;
-    $("p-buy_window_start").value = DEFAULT_PARAMS.buy_window_start;
-    $("p-buy_window_end").value = DEFAULT_PARAMS.buy_window_end;
-    $("p-min_amplitude_pct").value = DEFAULT_PARAMS.min_amplitude_pct;
+    for (const key of Object.keys(PARAM_SPECS)) {
+      const slider = $(`p-${key}`);
+      if (slider) slider.value = DEFAULT_PARAMS[key];
+    }
     $("p-require_below_zero_close").checked = DEFAULT_PARAMS.require_below_zero_close;
     $("p-exclude_pure_one_word_boards").checked = DEFAULT_PARAMS.exclude_pure_one_word_boards;
-    syncParamLabels();
+    if ($("p-custom_keywords")) $("p-custom_keywords").value = "";
+    syncParamLabels(true);
     runScan();
   });
 

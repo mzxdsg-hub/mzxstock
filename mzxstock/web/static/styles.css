@@ -247,6 +247,8 @@ body {
 .param-row {
   display: flex;
   justify-content: space-between;
+  align-items: center;
+  gap: 6px;
   font-size: 12px;
   color: var(--text-secondary);
 }
@@ -255,6 +257,49 @@ body {
   color: var(--text-primary);
   font-family: var(--font-mono);
   font-weight: 600;
+}
+
+.num-unit {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-family: var(--font-mono);
+}
+
+.param-num {
+  width: 54px;
+  background: var(--bg-root);
+  border: 1px solid var(--border-strong);
+  color: var(--text-primary);
+  border-radius: 4px;
+  padding: 2px 5px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  text-align: right;
+}
+
+.param-num.compact {
+  width: 40px;
+  padding: 2px 4px;
+}
+
+.param-num:focus,
+.param-text:focus {
+  outline: none;
+  border-color: var(--amber);
+}
+
+.param-text {
+  width: 100%;
+  background: var(--bg-root);
+  border: 1px solid var(--border-strong);
+  color: var(--text-primary);
+  border-radius: 4px;
+  padding: 5px 8px;
+  font-size: 12px;
 }
 
 input[type="range"] {
@@ -565,6 +610,69 @@ input[type="range"] {
 .dot-buy { background: #f59e0b; }
 .dot-lu { background: #fb7185; }
 
+.profile-strip {
+  background: var(--bg-root);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.profile-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  color: var(--text-secondary);
+}
+
+.profile-kv strong {
+  color: var(--amber);
+  font-weight: 600;
+}
+
+.profile-concepts-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
+.profile-label {
+  color: var(--sky);
+  font-weight: 600;
+  margin-right: 2px;
+}
+
+.concept-chip {
+  background: rgba(56, 189, 248, 0.1);
+  color: #7dd3fc;
+  border: 1px solid rgba(56, 189, 248, 0.22);
+  padding: 1px 6px;
+  border-radius: 3px;
+  font-size: 11px;
+}
+
+.concept-chip.hit {
+  background: rgba(245, 158, 11, 0.22);
+  color: #fde68a;
+  border-color: rgba(245, 158, 11, 0.7);
+  font-weight: 600;
+}
+
+.kw-hit-tag {
+  display: inline-block;
+  margin-left: 4px;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: rgba(245, 158, 11, 0.22);
+  color: #fbbf24;
+  font-size: 10px;
+  font-weight: 600;
+}
+
 .hud-bar {
   background: var(--bg-root);
   border: 1px solid var(--border);
@@ -592,6 +700,7 @@ input[type="range"] {
   border-radius: var(--radius-sm);
   height: 390px;
   position: relative;
+  overflow: hidden;
 }
 
 .intraday-wrap {
@@ -601,6 +710,7 @@ input[type="range"] {
   height: 390px;
   display: flex;
   flex-direction: column;
+  overflow: hidden;
 }
 
 .intraday-header {
@@ -610,17 +720,22 @@ input[type="range"] {
   border-bottom: 1px solid var(--border);
   font-size: 11px;
   font-weight: 600;
+  flex-shrink: 0;
 }
 
-.kline-wrap canvas {
+.intraday-canvas-box {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+  overflow: hidden;
+}
+
+.kline-wrap canvas,
+.intraday-canvas-box canvas {
+  position: absolute;
+  inset: 0;
   width: 100%;
   height: 100%;
-  display: block;
-}
-
-.intraday-wrap canvas {
-  width: 100%;
-  flex: 1;
   display: block;
 }
 

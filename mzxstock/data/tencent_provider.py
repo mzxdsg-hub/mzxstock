@@ -290,8 +290,125 @@ class TencentProvider:
             "ticks": ticks,
         }
 
+    @classmethod
+    def _to_em_f10_code(cls, symbol: str) -> str:
+        tx = cls._to_tx_code(symbol)
+        return tx[:2].upper() + tx[2:]
+
+    def get_realtime_quote(self, symbol: str) -> dict:
+        """Fetch real-time snapshot (name, OHLCV, pct_chg, turnover_rate, float/total mcap) via qt.gtimg.cn."""
+        tx_code = self._to_tx_code(symbol)
+        cache_key = f"qt_{tx_code}"
+        cached = self._read_cache(cache_key, intraday=True)
+        if isinstance(cached, dict) and cached.get("symbol"):
+            return cached
+
+        r = self._gentle_get(f"https://qt.gtimg.cn/q={tx_code}", timeout=6)
+        text = r.text
+        if '="' not in text:
+            return {}
+        parts = text.split('="', 1)[1].split("~")
+        if len(parts) < 46 or not parts[1].strip():
+            return {}
+
+        def _f(idx: int) -> float:
+            try:
+                return float(parts[idx]) if idx < len(parts) and parts[idx] != "" else 0.0
+            except Exception:
+                return 0.0
+
+        ts_raw = parts[30] if len(parts) > 30 else ""
+        date_str = f"{ts_raw[:4]}-{ts_raw[4:6]}-{ts_raw[6:8]}" if len(ts_raw) >= 8 else ""
+        snap = {
+            "symbol": self._clean_symbol(symbol),
+            "name": parts[1].strip(),
+            "date": date_str,
+            "close": round(_f(3), 2),
+            "prev_close": round(_f(4), 2),
+            "open": round(_f(5), 2),
+            "volume": _f(6),
+            "pct_chg": round(_f(32), 2),
+            "high": round(_f(33), 2),
+            "low": round(_f(34), 2),
+            "turnover_rate": round(_f(38), 2),
+            "amplitude_pct": round(_f(43), 2),
+            "float_mcap": round(_f(44), 2),
+            "total_mcap": round(_f(45), 2),
+        }
+        self._write_cache(cache_key, snap)
+        return snap
+
+    def _get_kline_sohu(self, symbol: str, days: int = 60) -> pd.DataFrame:
+        """Fetch historical A-share daily OHLCV + turnover_rate from Sohu hisHq (works for SH/SZ/BJ 920xxx on AWS)."""
+        code = self._clean_symbol(symbol)
+        end_dt = datetime.now(_CST)
+        start_dt = end_dt - timedelta(days=int(days * 1.9) + 25)
+        url = (
+            f"https://q.stock.sohu.com/hisHq?code=cn_{code}"
+            f"&start={start_dt.strftime('%Y%m%d')}&end={end_dt.strftime('%Y%m%d')}"
+        )
+        r = self._gentle_get(url, timeout=8)
+        payload = r.json()
+        if not isinstance(payload, list) or not payload or payload[0].get("status") != 0:
+            return pd.DataFrame()
+        hq = payload[0].get("hq") or []
+        if not hq:
+            return pd.DataFrame()
+
+        rows = []
+        # Sohu format (newest-first): [date, open, close, chg, pct_chg%, low, high, volume, amount, turnover%]
+        for item in reversed(hq):
+            if len(item) < 8:
+                continue
+            try:
+                pct_val = float(str(item[4]).replace("%", ""))
+            except Exception:
+                pct_val = 0.0
+            try:
+                tr_val = float(str(item[9]).replace("%", "")) if len(item) > 9 and item[9] != "-" else 0.0
+            except Exception:
+                tr_val = 0.0
+            rows.append(
+                {
+                    "date": str(item[0]),
+                    "open": round(float(item[1]), 2),
+                    "close": round(float(item[2]), 2),
+                    "low": round(float(item[5]), 2),
+                    "high": round(float(item[6]), 2),
+                    "volume": float(item[7]),
+                    "pct_chg": round(pct_val, 2),
+                    "turnover_rate": round(tr_val, 2),
+                }
+            )
+        if not rows:
+            return pd.DataFrame()
+
+        # Overlay live intraday bar from qt.gtimg.cn if Sohu hasn't published today's bar yet
+        try:
+            snap = self.get_realtime_quote(code)
+            if snap and snap.get("date") and snap.get("close", 0) > 0 and snap.get("open", 0) > 0:
+                live_row = {
+                    "date": snap["date"],
+                    "open": snap["open"],
+                    "close": snap["close"],
+                    "low": snap["low"] or min(snap["open"], snap["close"]),
+                    "high": snap["high"] or max(snap["open"], snap["close"]),
+                    "volume": snap["volume"],
+                    "pct_chg": snap["pct_chg"],
+                    "turnover_rate": snap["turnover_rate"],
+                }
+                if rows[-1]["date"] == snap["date"]:
+                    rows[-1] = live_row
+                elif snap["date"] > rows[-1]["date"]:
+                    rows.append(live_row)
+        except Exception:
+            pass
+
+        df = pd.DataFrame(rows).tail(days).reset_index(drop=True)
+        return df
+
     def get_kline(self, symbol: str, days: int = 60) -> pd.DataFrame:
-        """Fetch forward-adjusted daily OHLCV K-line (Tencent primary, Yahoo Finance automatic fallback)."""
+        """Fetch daily OHLCV K-line (Tencent newfqkline -> Sohu hisHq [incl. BSE 920xxx] -> Yahoo Finance)."""
         tx_code = self._to_tx_code(symbol)
         cache_key = f"kline_{tx_code}_{days}"
         cached = self._read_cache(cache_key)
@@ -299,11 +416,11 @@ class TencentProvider:
             return pd.DataFrame(cached)
 
         df = pd.DataFrame()
-        # Skip Tencent ifzqgtimg if it recently returned 501 WAF on this host IP
+        # 1. Tencent newfqkline (supports SH/SZ/BJ 920xxx + turnover_rate; skips if 501 WAF active)
         if time.monotonic() >= getattr(self, "_ifzq_blocked_until", 0.0):
             try:
                 url = (
-                    "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/fqkline/get"
+                    "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get"
                     f"?param={tx_code},day,,,{days},qfq"
                 )
                 r = self._gentle_get(url, timeout=8)
@@ -314,6 +431,12 @@ class TencentProvider:
                 for item in raw_bars:
                     if len(item) < 6:
                         continue
+                    tr = 0.0
+                    if len(item) > 7:
+                        try:
+                            tr = float(item[7])
+                        except Exception:
+                            tr = 0.0
                     rows.append(
                         {
                             "date": str(item[0]),
@@ -322,6 +445,7 @@ class TencentProvider:
                             "high": float(item[3]),
                             "low": float(item[4]),
                             "volume": float(item[5]),
+                            "turnover_rate": round(tr, 2),
                         }
                     )
                 if rows:
@@ -333,8 +457,21 @@ class TencentProvider:
             except Exception:
                 pass
 
+        # 2. Sohu hisHq fallback (works on AWS for ALL SH/SZ/BJ 920xxx + includes turnover_rate)
+        if df.empty or len(df) < 3:
+            try:
+                sohu_df = self._get_kline_sohu(symbol, days=days)
+                if len(sohu_df) > len(df):
+                    df = sohu_df
+            except Exception:
+                pass
+
+        # 3. Yahoo Finance fallback (SH/SZ)
         if df.empty:
-            df = self._get_kline_yahoo(symbol, days=days)
+            try:
+                df = self._get_kline_yahoo(symbol, days=days)
+            except Exception:
+                pass
 
         if not df.empty:
             self._write_cache(cache_key, df.to_dict(orient="records"))
@@ -342,17 +479,97 @@ class TencentProvider:
 
     def get_stock_name(self, symbol: str) -> str:
         """Fetch real-time Chinese stock name via qt.gtimg.cn."""
-        tx_code = self._to_tx_code(symbol)
         try:
-            r = self._gentle_get(f"https://qt.gtimg.cn/q={tx_code}", timeout=5)
-            text = r.text
-            if '="' in text:
-                parts = text.split('="', 1)[1].split("~")
-                if len(parts) > 2 and parts[1].strip():
-                    return parts[1].strip()
+            snap = self.get_realtime_quote(symbol)
+            if snap.get("name"):
+                return snap["name"]
         except Exception:
             pass
         return self._clean_symbol(symbol)
+
+    def get_stock_profile(self, symbol: str) -> dict:
+        """Fetch F10 industry, sub-industry, region, concept themes (24h cached) + live float market cap."""
+        code = self._clean_symbol(symbol)
+        em_code = self._to_em_f10_code(code)
+
+        # Static F10 fields cached for 24 hours
+        f10_key = f"f10_{em_code}"
+        f10_path = self._cache_path(f10_key)
+        f10: Optional[dict] = None
+        if f10_path.exists():
+            mtime = datetime.fromtimestamp(f10_path.stat().st_mtime)
+            if datetime.now() - mtime <= timedelta(hours=24):
+                try:
+                    f10 = json.loads(f10_path.read_text(encoding="utf-8"))
+                except Exception:
+                    f10 = None
+
+        if f10 is None:
+            industry = ""
+            sub_industry = ""
+            region = ""
+            concepts: list[str] = []
+            try:
+                r1 = self._gentle_get(
+                    f"https://emweb.securities.eastmoney.com/PC_HSF10/CompanySurvey/PageAjax?code={em_code}",
+                    timeout=6,
+                )
+                jb_list = r1.json().get("jbzl") or []
+                if jb_list:
+                    jb = jb_list[0]
+                    em_ind = str(jb.get("EM2016") or "").strip()
+                    parts = [p.strip() for p in em_ind.split("-") if p.strip()]
+                    if parts:
+                        industry = parts[0]
+                        sub_industry = parts[-1] if len(parts) > 1 else parts[0]
+                    elif jb.get("INDUSTRYCSRC1"):
+                        csrc = str(jb["INDUSTRYCSRC1"]).split("-")
+                        industry = csrc[0].strip()
+                        sub_industry = csrc[-1].strip()
+                    region = str(jb.get("PROVINCE") or "").strip()
+            except Exception:
+                pass
+
+            try:
+                r2 = self._gentle_get(
+                    f"https://emweb.securities.eastmoney.com/PC_HSF10/CoreConception/PageAjax?code={em_code}",
+                    timeout=6,
+                )
+                ssbk = r2.json().get("ssbk") or []
+                for item in ssbk:
+                    bname = str(item.get("BOARD_NAME") or "").strip()
+                    if bname and bname not in concepts:
+                        concepts.append(bname)
+                    if len(concepts) >= 14:
+                        break
+            except Exception:
+                pass
+
+            f10 = {
+                "industry": industry,
+                "sub_industry": sub_industry,
+                "region": region,
+                "concepts": concepts,
+            }
+            if industry or concepts or region:
+                self._write_cache(f10_key, f10)
+
+        snap = {}
+        try:
+            snap = self.get_realtime_quote(code)
+        except Exception:
+            snap = {}
+
+        return {
+            "symbol": code,
+            "industry": f10.get("industry", ""),
+            "sub_industry": f10.get("sub_industry", ""),
+            "region": f10.get("region", ""),
+            "concepts": f10.get("concepts", []),
+            "float_mcap": snap.get("float_mcap", 0.0),
+            "total_mcap": snap.get("total_mcap", 0.0),
+            "turnover_rate": snap.get("turnover_rate", 0.0),
+        }
 
     def get_intraday(self, symbol: str) -> dict:
         """Fetch real-time 1-minute intraday ticks (Tencent primary, Yahoo Finance automatic fallback)."""

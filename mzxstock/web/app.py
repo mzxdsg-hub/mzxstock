@@ -276,8 +276,18 @@ def api_stock_detail(symbol: str, req: StockDetailRequest):
             except Exception:
                 continue
 
+    # F10 profile (industry, sub-industry, region, concepts, float market cap)
+    if actual_source == "sample":
+        profile = _sample_provider.get_stock_profile(code)
+    else:
+        try:
+            profile = _tencent_provider.get_stock_profile(code)
+        except Exception:
+            profile = {"symbol": code, "industry": "", "sub_industry": "", "region": "", "concepts": [], "float_mcap": 0.0, "total_mcap": 0.0, "turnover_rate": 0.0}
+
     bars = []
     for idx, row in enriched.iterrows():
+        tr = float(row["turnover_rate"]) if "turnover_rate" in enriched.columns and row["turnover_rate"] == row["turnover_rate"] else 0.0
         bars.append(
             {
                 "idx": int(idx),
@@ -290,6 +300,7 @@ def api_stock_detail(symbol: str, req: StockDetailRequest):
                 "pct_chg": round(float(row["pct_chg"]), 2),
                 "amplitude_pct": round(float(row["amplitude_pct"]), 2),
                 "vol_ratio": round(float(row["vol_ratio"]), 2),
+                "turnover_rate": round(tr, 2),
                 "ma5": round(float(row["ma5"]), 2),
                 "ma10": round(float(row["ma10"]), 2),
                 "ma20": round(float(row["ma20"]), 2),
@@ -305,6 +316,7 @@ def api_stock_detail(symbol: str, req: StockDetailRequest):
         "source": actual_source,
         "notice": notice,
         "analysis": analysis.model_dump(),
+        "profile": profile,
         "bars": bars,
         "intraday": intraday,
     }
