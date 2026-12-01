@@ -1,0 +1,14 @@
+services:
+  mzxstock:
+    build: .
+    container_name: mzxstock
+    restart: always
+    ports:
+      - "${PORT:-8000}:8000"
+    environment:
+      - TZ=Asia/Shanghai
+    volumes:
+      - mzxstock_cache:/app/.mzxstock_cache
+
+volumes:
+  mzxstock_cache:

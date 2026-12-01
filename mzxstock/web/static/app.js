@@ -1,0 +1,922 @@
+/* mzxstock Frontend Controller + High-DPI Financial Canvas Renderer */
+
+const DEFAULT_PARAMS = {
+  hot_rank_top_n: 30,
+  origin_lookback_days: 30,
+  vol_ma_window: 5,
+  min_origin_vol_ratio: 1.5,
+  max_origin_vol_ratio: 3.0,
+  cycle_days: 5,
+  max_cycles: 2,
+  min_consecutive_limit_ups: 2,
+  strong_consecutive_limit_ups: 3,
+  buy_window_start: 4,
+  buy_window_end: 7,
+  min_amplitude_pct: 7.0,
+  require_below_zero_close: false,
+  max_buy_day_pct_chg: 3.0,
+  require_intraday_below_zero: true,
+  exclude_pure_one_word_boards: true,
+};
+
+const state = {
+  source: "live",
+  statusFilter: "ALL",
+  scanItems: [],
+  selectedSymbol: null,
+  detailPayload: null,
+  hoverIdx: -1,
+  lastBacktest: null,
+};
+
+const $ = (id) => document.getElementById(id);
+
+function readStrategyParams() {
+  const bStart = Number($("p-buy_window_start").value);
+  const bEnd = Math.max(bStart + 1, Number($("p-buy_window_end").value));
+  const minVol = Number($("p-min_origin_vol_ratio").value);
+  const maxVol = Math.max(minVol + 0.3, Number($("p-max_origin_vol_ratio").value));
+  return {
+    ...DEFAULT_PARAMS,
+    hot_rank_top_n: Number($("p-hot_rank_top_n").value),
+    origin_lookback_days: Number($("p-origin_lookback_days").value),
+    min_origin_vol_ratio: minVol,
+    max_origin_vol_ratio: maxVol,
+    cycle_days: Number($("p-cycle_days").value),
+    max_cycles: Number($("p-max_cycles").value),
+    min_consecutive_limit_ups: Number($("p-min_consecutive_limit_ups").value),
+    buy_window_start: bStart,
+    buy_window_end: bEnd,
+    min_amplitude_pct: Number($("p-min_amplitude_pct").value),
+    require_below_zero_close: $("p-require_below_zero_close").checked,
+    exclude_pure_one_word_boards: $("p-exclude_pure_one_word_boards").checked,
+  };
+}
+
+function readBacktestParams() {
+  return {
+    hold_days: Number($("bt-hold_days").value) || 4,
+    take_profit_pct: Number($("bt-take_profit_pct").value) || 20,
+    stop_loss_pct: Number($("bt-stop_loss_pct").value) || 8,
+    position_fraction: $("bt-position_fraction").value,
+    entry_price_mode: $("bt-entry_price_mode").value,
+    exit_on_limit_up_break: $("bt-exit_on_limit_up_break").checked,
+  };
+}
+
+function syncParamLabels() {
+  const p = readStrategyParams();
+  $("val-hot_rank_top_n").textContent = `${p.hot_rank_top_n}`;
+  $("val-origin_lookback_days").textContent = `${p.origin_lookback_days} 天`;
+  $("val-min_origin_vol_ratio").textContent = `${p.min_origin_vol_ratio.toFixed(1)}x`;
+  $("val-max_origin_vol_ratio").textContent = `${p.max_origin_vol_ratio.toFixed(1)}x`;
+  $("val-cycle_combo").textContent = `${p.cycle_days}天 × ${p.max_cycles}周期`;
+  $("val-min_consecutive_limit_ups").textContent = `${p.min_consecutive_limit_ups} 板`;
+  $("val-buy_window").textContent = `第${p.buy_window_start}–${p.buy_window_end}日`;
+  $("val-min_amplitude_pct").textContent = `${p.min_amplitude_pct.toFixed(1)}%`;
+}
+
+function showNotice(msg) {
+  const el = $("notice-banner");
+  if (!msg) {
+    el.classList.add("hidden");
+    el.textContent = "";
+    return;
+  }
+  el.textContent = msg;
+  el.classList.remove("hidden");
+}
+
+function badgeForStatus(status, label) {
+  const clsMap = {
+    BUY_SIGNAL: "badge-buy",
+    STRONG_CANDIDATE: "badge-strong",
+    CANDIDATE: "badge-cand",
+    FILTERED: "badge-filtered",
+    WATCH: "badge-watch",
+  };
+  return `<span class="badge ${clsMap[status] || "badge-watch"}">${label}</span>`;
+}
+
+function fmtPct(v) {
+  if (v === null || v === undefined || Number.isNaN(v)) return "--";
+  const sign = v > 0 ? "+" : "";
+  const cls = v > 0 ? "text-up" : v < 0 ? "text-down" : "";
+  return `<span class="${cls}">${sign}${Number(v).toFixed(2)}%</span>`;
+}
+
+async function runScan() {
+  $("scan-tbody").innerHTML = `<tr><td colspan="8" class="empty-cell">正在扫描人气标的...</td></tr>`;
+  try {
+    const res = await fetch("/api/scan", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        source: state.source,
+        strategy: readStrategyParams(),
+      }),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    showNotice(data.notice);
+    state.scanItems = data.items || [];
+    $("kpi-buy").textContent = data.counts?.BUY_SIGNAL ?? 0;
+    $("kpi-strong").textContent = data.counts?.STRONG_CANDIDATE ?? 0;
+    $("kpi-cand").textContent = data.counts?.CANDIDATE ?? 0;
+    $("kpi-filtered").textContent = data.counts?.FILTERED ?? 0;
+
+    renderScanTable();
+
+    // Auto-select previously selected or first item
+    const target =
+      state.scanItems.find((x) => x.symbol === state.selectedSymbol) || state.scanItems[0];
+    if (target) {
+      await loadStockDetail(target.symbol, target.name, target.sector, target.hot_rank);
+    }
+  } catch (err) {
+    showNotice(`扫描失败：${err.message}`);
+    $("scan-tbody").innerHTML = `<tr><td colspan="8" class="empty-cell">扫描出错，请重试</td></tr>`;
+  }
+}
+
+function renderScanTable() {
+  const tbody = $("scan-tbody");
+  const filtered = state.scanItems.filter((item) => {
+    if (state.statusFilter === "ALL") return true;
+    if (state.statusFilter === "CANDIDATE_ALL") {
+      return item.status === "STRONG_CANDIDATE" || item.status === "CANDIDATE";
+    }
+    return item.status === state.statusFilter;
+  });
+
+  if (!filtered.length) {
+    tbody.innerHTML = `<tr><td colspan="8" class="empty-cell">当前筛选条件下无匹配标的</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = filtered
+    .map((item) => {
+      const sig = item.signal;
+      const consec = sig && sig.consecutive_limit_ups ? `${sig.consecutive_limit_ups}板` : "-";
+      const bday = sig && sig.buy_day_num ? `第${sig.buy_day_num}日` : "-";
+      const score = sig && sig.score ? sig.score.toFixed(1) : "-";
+      const pos = sig ? sig.suggested_position : "-";
+      const selected = item.symbol === state.selectedSymbol ? "selected" : "";
+      return `
+        <tr class="${selected}" data-symbol="${item.symbol}" data-name="${item.name}" data-sector="${item.sector || ""}" data-rank="${item.hot_rank || ""}">
+          <td class="muted">#${item.hot_rank || "-"}</td>
+          <td>
+            <div class="stock-cell">
+              <span class="stock-name">${item.name}</span>
+              <span class="stock-code">${item.symbol} · ${item.sector || "A股"}</span>
+            </div>
+          </td>
+          <td>${badgeForStatus(item.status, item.status_label)}</td>
+          <td>${consec}</td>
+          <td class="${sig && sig.buy_day_num ? "text-amber" : "muted"}">${bday}</td>
+          <td>${score}</td>
+          <td>${pos}</td>
+          <td>${fmtPct(item.latest_pct_chg)}</td>
+        </tr>
+      `;
+    })
+    .join("");
+
+  tbody.querySelectorAll("tr[data-symbol]").forEach((tr) => {
+    tr.addEventListener("click", () => {
+      const { symbol, name, sector, rank } = tr.dataset;
+      loadStockDetail(symbol, name, sector, rank ? Number(rank) : null);
+    });
+  });
+}
+
+async function loadStockDetail(symbol, name = "", sector = "", hotRank = null) {
+  state.selectedSymbol = symbol;
+  renderScanTable();
+  try {
+    const res = await fetch(`/api/stock/${encodeURIComponent(symbol)}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        source: state.source,
+        strategy: readStrategyParams(),
+        name,
+        sector,
+        hot_rank: hotRank,
+      }),
+    });
+    if (!res.ok) {
+      const errData = await res.json().catch(() => ({}));
+      throw new Error(errData.detail || `HTTP ${res.status}`);
+    }
+    const payload = await res.json();
+    state.detailPayload = payload;
+    state.hoverIdx = -1;
+    if (payload.notice) showNotice(payload.notice);
+
+    const a = payload.analysis;
+    $("detail-title").textContent = `${a.name} (${a.symbol})`;
+    $("detail-meta").innerHTML = `${a.sector || "A股"} · 最新 ${a.latest_close.toFixed(2)} (${fmtPct(a.latest_pct_chg)}) · ${badgeForStatus(a.status, a.status_label)}`;
+
+    const reasons = a.signal?.reasons?.length
+      ? a.signal.reasons
+      : [a.summary || "暂未触发龙头首阴形态"];
+    $("signal-reasons").innerHTML = reasons.map((r) => `<li>${r}</li>`).join("");
+
+    renderKlineChart();
+    renderIntradayChart();
+  } catch (err) {
+    showNotice(`加载 ${symbol} 详情失败：${err.message}`);
+  }
+}
+
+/* ============================================================
+   HIGH-DPI K-LINE + VOLUME + PATTERN ANNOTATION CANVAS
+   ============================================================ */
+function setupCanvas(canvas) {
+  const dpr = window.devicePixelRatio || 1;
+  const rect = canvas.getBoundingClientRect();
+  canvas.width = Math.max(1, Math.floor(rect.width * dpr));
+  canvas.height = Math.max(1, Math.floor(rect.height * dpr));
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return { ctx, w: rect.width, h: rect.height };
+}
+
+function drawArrow(ctx, fromX, fromY, toX, toY, color, label, labelAbove = true) {
+  ctx.save();
+  ctx.strokeStyle = color;
+  ctx.fillStyle = color;
+  ctx.lineWidth = 1.6;
+  ctx.beginPath();
+  ctx.moveTo(fromX, fromY);
+  ctx.lineTo(toX, toY);
+  ctx.stroke();
+
+  const angle = Math.atan2(toY - fromY, toX - fromX);
+  const head = 7;
+  ctx.beginPath();
+  ctx.moveTo(toX, toY);
+  ctx.lineTo(toX - head * Math.cos(angle - Math.PI / 6), toY - head * Math.sin(angle - Math.PI / 6));
+  ctx.lineTo(toX - head * Math.cos(angle + Math.PI / 6), toY - head * Math.sin(angle + Math.PI / 6));
+  ctx.closePath();
+  ctx.fill();
+
+  if (label) {
+    ctx.font = '600 12px "PingFang SC", "Microsoft YaHei", sans-serif';
+    ctx.textAlign = "center";
+    ctx.fillText(label, fromX, labelAbove ? fromY - 5 : fromY + 13);
+  }
+  ctx.restore();
+}
+
+function renderKlineChart() {
+  const canvas = $("kline-canvas");
+  if (!state.detailPayload || !state.detailPayload.bars?.length) return;
+
+  const { ctx, w, h } = setupCanvas(canvas);
+  const allBars = state.detailPayload.bars;
+  const maxVisible = 42;
+  const offset = Math.max(0, allBars.length - maxVisible);
+  const bars = allBars.slice(offset);
+  const sig = state.detailPayload.analysis?.signal;
+
+  ctx.clearRect(0, 0, w, h);
+
+  const padL = 52;
+  const padR = 14;
+  const padT = 30;
+  const padB = 22;
+  const plotW = w - padL - padR;
+  const priceH = (h - padT - padB) * 0.68;
+  const volTop = padT + priceH + 16;
+  const volH = h - padB - volTop;
+
+  let minP = Infinity;
+  let maxP = -Infinity;
+  let maxV = 0;
+  for (const b of bars) {
+    minP = Math.min(minP, b.low);
+    maxP = Math.max(maxP, b.high);
+    maxV = Math.max(maxV, b.volume);
+  }
+  const pMargin = (maxP - minP) * 0.12 || 0.2;
+  minP -= pMargin;
+  maxP += pMargin;
+  maxV = maxV * 1.15 || 1;
+
+  const xAt = (i) => padL + ((i + 0.5) / bars.length) * plotW;
+  const yPrice = (p) => padT + ((maxP - p) / (maxP - minP)) * priceH;
+  const yVol = (v) => volTop + volH - (v / maxV) * volH;
+  const candleW = Math.max(3, Math.min(13, (plotW / bars.length) * 0.65));
+
+  // Horizontal grid lines & price labels
+  ctx.strokeStyle = "rgba(148, 163, 184, 0.1)";
+  ctx.fillStyle = "#64748b";
+  ctx.font = '10px "JetBrains Mono", monospace';
+  ctx.textAlign = "right";
+  for (let i = 0; i <= 4; i++) {
+    const p = minP + ((maxP - minP) * i) / 4;
+    const y = yPrice(p);
+    ctx.beginPath();
+    ctx.moveTo(padL, y);
+    ctx.lineTo(w - padR, y);
+    ctx.stroke();
+    ctx.fillText(p.toFixed(2), padL - 6, y + 3);
+  }
+
+  // Divider between price & volume
+  ctx.strokeStyle = "rgba(148, 163, 184, 0.16)";
+  ctx.beginPath();
+  ctx.moveTo(padL, volTop - 6);
+  ctx.lineTo(w - padR, volTop - 6);
+  ctx.stroke();
+
+  // Draw Launch Box (启动红框) behind candles
+  if (sig && sig.launch_start_idx !== null && sig.launch_end_idx !== null) {
+    const ls = sig.launch_start_idx - offset;
+    const le = sig.launch_end_idx - offset;
+    if (le >= 0 && ls < bars.length) {
+      const cStart = Math.max(0, ls);
+      const cEnd = Math.min(bars.length - 1, le);
+      let boxHi = -Infinity;
+      let boxLo = Infinity;
+      for (let i = cStart; i <= cEnd; i++) {
+        boxHi = Math.max(boxHi, bars[i].high);
+        boxLo = Math.min(boxLo, bars[i].low);
+      }
+      const bx1 = xAt(cStart) - candleW * 0.85;
+      const bx2 = xAt(cEnd) + candleW * 0.85;
+      const by1 = Math.max(padT + 2, yPrice(boxHi) - 18);
+      const by2 = Math.min(padT + priceH, yPrice(boxLo) + 8);
+
+      ctx.save();
+      ctx.fillStyle = "rgba(239, 68, 68, 0.06)";
+      ctx.strokeStyle = "rgba(239, 68, 68, 0.85)";
+      ctx.lineWidth = 1.4;
+      ctx.setLineDash([4, 3]);
+      ctx.fillRect(bx1, by1, bx2 - bx1, by2 - by1);
+      ctx.strokeRect(bx1, by1, bx2 - bx1, by2 - by1);
+      ctx.setLineDash([]);
+      ctx.fillStyle = "#f87171";
+      ctx.font = '600 11px "PingFang SC", sans-serif';
+      ctx.textAlign = "center";
+      ctx.fillText("启动", (bx1 + bx2) / 2, by1 - 5);
+      ctx.restore();
+
+      // Day numbering 1, 2, 3, 4, 5 inside launch box (and B-point day number)
+      ctx.save();
+      ctx.fillStyle = "#cbd5e1";
+      ctx.font = '600 10px "JetBrains Mono", monospace';
+      ctx.textAlign = "center";
+      for (let i = cStart; i <= cEnd; i++) {
+        const dayNum = i - ls + 1;
+        ctx.fillText(String(dayNum), xAt(i), yPrice(bars[i].high) - 5);
+      }
+      ctx.restore();
+    }
+  }
+
+  // Draw MA lines (MA5 amber, MA10 sky, MA20 slate)
+  const maSpecs = [
+    { key: "ma5", color: "rgba(245, 158, 11, 0.7)" },
+    { key: "ma10", color: "rgba(56, 189, 248, 0.65)" },
+    { key: "ma20", color: "rgba(148, 163, 184, 0.5)" },
+  ];
+  for (const ma of maSpecs) {
+    ctx.beginPath();
+    ctx.strokeStyle = ma.color;
+    ctx.lineWidth = 1.1;
+    bars.forEach((b, i) => {
+      const x = xAt(i);
+      const y = yPrice(b[ma.key]);
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+  }
+
+  // Draw Candles + Volume Bars
+  bars.forEach((b, i) => {
+    const x = xAt(i);
+    const isUp = b.close >= b.open;
+    const bodyColor = b.is_limit_up ? "#fb7185" : isUp ? "#ef4444" : "#10b981";
+    const yO = yPrice(b.open);
+    const yC = yPrice(b.close);
+    const yH = yPrice(b.high);
+    const yL = yPrice(b.low);
+
+    // Wick
+    ctx.strokeStyle = bodyColor;
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.moveTo(x, yH);
+    ctx.lineTo(x, yL);
+    ctx.stroke();
+
+    // Body
+    const top = Math.min(yO, yC);
+    const bh = Math.max(1.5, Math.abs(yC - yO));
+    ctx.fillStyle = bodyColor;
+    ctx.fillRect(x - candleW / 2, top, candleW, bh);
+
+    // Subtle gold cap for limit-up boards
+    if (b.is_limit_up) {
+      ctx.fillStyle = "#f59e0b";
+      ctx.fillRect(x - candleW / 2, top - 2, candleW, 2);
+    }
+
+    // Volume bar
+    const vy = yVol(b.volume);
+    ctx.fillStyle = isUp ? "rgba(239, 68, 68, 0.65)" : "rgba(16, 185, 129, 0.65)";
+    ctx.fillRect(x - candleW / 2, vy, candleW, volTop + volH - vy);
+  });
+
+  // Annotations: 起点 & B点 Arrows
+  if (sig && sig.origin_idx !== null) {
+    const oi = sig.origin_idx - offset;
+    if (oi >= 0 && oi < bars.length) {
+      const ox = xAt(oi);
+      const oy = yPrice(bars[oi].high);
+      drawArrow(ctx, Math.min(w - 30, ox + 24), Math.max(16, oy - 36), ox, oy - 4, "#38bdf8", "起点");
+      // Also highlight volume bar at origin
+      const ovy = yVol(bars[oi].volume);
+      drawArrow(ctx, ox, Math.min(h - 4, ovy + 22), ox, ovy + 3, "#38bdf8", "", false);
+    }
+  }
+
+  if (sig && sig.buy_idx !== null) {
+    const bi = sig.buy_idx - offset;
+    if (bi >= 0 && bi < bars.length) {
+      const bx = xAt(bi);
+      const by = yPrice(bars[bi].high);
+      drawArrow(ctx, bx - 10, Math.max(18, by - 36), bx, by - 4, "#f59e0b", `B点(第${sig.buy_day_num}日)`);
+    }
+  }
+
+  // Date labels along X-axis
+  ctx.fillStyle = "#64748b";
+  ctx.font = '10px "JetBrains Mono", monospace';
+  ctx.textAlign = "center";
+  const step = Math.max(1, Math.floor(bars.length / 5));
+  for (let i = 0; i < bars.length; i += step) {
+    ctx.fillText(bars[i].date.slice(5), xAt(i), h - 6);
+  }
+
+  // Hover crosshair
+  if (state.hoverIdx >= 0 && state.hoverIdx < bars.length) {
+    const hx = xAt(state.hoverIdx);
+    ctx.save();
+    ctx.strokeStyle = "rgba(226, 232, 240, 0.35)";
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath();
+    ctx.moveTo(hx, padT);
+    ctx.lineTo(hx, h - padB);
+    ctx.stroke();
+    ctx.restore();
+
+    const b = bars[state.hoverIdx];
+    const pctCls = b.pct_chg >= 0 ? "text-up" : "text-down";
+    $("kline-hud").innerHTML = `
+      <span><strong>${b.date}</strong></span>
+      <span>开 ${b.open.toFixed(2)}</span>
+      <span>高 ${b.high.toFixed(2)}</span>
+      <span>低 ${b.low.toFixed(2)}</span>
+      <span>收 ${b.close.toFixed(2)}</span>
+      <span class="${pctCls}">${b.pct_chg >= 0 ? "+" : ""}${b.pct_chg.toFixed(2)}%</span>
+      <span>振幅 ${b.amplitude_pct.toFixed(2)}%</span>
+      <span>量比 ${b.vol_ratio.toFixed(2)}x</span>
+      ${b.is_limit_up ? '<span class="text-amber">涨停</span>' : ""}
+    `;
+  }
+}
+
+/* ============================================================
+   INTRADAY (分时图) CANVAS RENDERER
+   ============================================================ */
+function renderIntradayChart() {
+  const canvas = $("intraday-canvas");
+  const intra = state.detailPayload?.intraday;
+  const ticks = intra?.ticks || [];
+  const { ctx, w, h } = setupCanvas(canvas);
+  ctx.clearRect(0, 0, w, h);
+
+  if (!ticks.length) {
+    $("intraday-title").textContent = "分时走势";
+    $("intraday-sub").textContent = "暂无分时数据";
+    ctx.fillStyle = "#64748b";
+    ctx.font = '12px "PingFang SC", sans-serif';
+    ctx.textAlign = "center";
+    ctx.fillText("暂无当日分时数据", w / 2, h / 2);
+    return;
+  }
+
+  const sig = state.detailPayload?.analysis?.signal;
+  $("intraday-title").textContent = sig?.buy_date === intra.date ? `B点分时 (${intra.date})` : `分时走势 (${intra.date})`;
+  $("intraday-sub").textContent = `昨收 ${intra.prev_close.toFixed(2)}`;
+
+  const padL = 44;
+  const padR = 10;
+  const padT = 14;
+  const padB = 22;
+  const plotW = w - padL - padR;
+  const priceH = (h - padT - padB) * 0.72;
+  const volTop = padT + priceH + 12;
+  const volH = h - padB - volTop;
+
+  const prev = intra.prev_close || ticks[0].price;
+  let maxDev = 0.02 * prev;
+  let maxV = 1;
+  for (const t of ticks) {
+    maxDev = Math.max(maxDev, Math.abs(t.price - prev), Math.abs(t.avg_price - prev));
+    maxV = Math.max(maxV, t.volume);
+  }
+  maxDev *= 1.12;
+  const minP = prev - maxDev;
+  const maxP = prev + maxDev;
+
+  const xAt = (i) => padL + (i / Math.max(1, ticks.length - 1)) * plotW;
+  const yP = (p) => padT + ((maxP - p) / (maxP - minP)) * priceH;
+  const yV = (v) => volTop + volH - (v / maxV) * volH;
+
+  // 0% axis dashed line (昨收)
+  const yZero = yP(prev);
+  ctx.save();
+  ctx.strokeStyle = "rgba(226, 232, 240, 0.35)";
+  ctx.setLineDash([4, 3]);
+  ctx.beginPath();
+  ctx.moveTo(padL, yZero);
+  ctx.lineTo(w - padR, yZero);
+  ctx.stroke();
+  ctx.restore();
+
+  // Y labels
+  ctx.font = '10px "JetBrains Mono", monospace';
+  ctx.textAlign = "right";
+  ctx.fillStyle = "#ef4444";
+  ctx.fillText(maxP.toFixed(2), padL - 5, padT + 6);
+  ctx.fillStyle = "#cbd5e1";
+  ctx.fillText("0.0%", padL - 5, yZero + 3);
+  ctx.fillStyle = "#10b981";
+  ctx.fillText(minP.toFixed(2), padL - 5, padT + priceH);
+
+  // Subtle fill under 0% axis for underwater moves
+  ctx.beginPath();
+  ticks.forEach((t, i) => {
+    const x = xAt(i);
+    const y = yP(t.price);
+    if (i === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  });
+  ctx.strokeStyle = "#e6edf3";
+  ctx.lineWidth = 1.4;
+  ctx.stroke();
+
+  // VWAP yellow/amber line
+  ctx.beginPath();
+  ticks.forEach((t, i) => {
+    const x = xAt(i);
+    const y = yP(t.avg_price);
+    if (i === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  });
+  ctx.strokeStyle = "#f59e0b";
+  ctx.lineWidth = 1.2;
+  ctx.stroke();
+
+  // Volume bars
+  const barW = Math.max(1.2, plotW / ticks.length - 0.6);
+  ticks.forEach((t, i) => {
+    const prevTick = i > 0 ? ticks[i - 1].price : prev;
+    ctx.fillStyle = t.price >= prevTick ? "rgba(239, 68, 68, 0.65)" : "rgba(16, 185, 129, 0.65)";
+    const vy = yV(t.volume);
+    ctx.fillRect(xAt(i) - barW / 2, vy, barW, volTop + volH - vy);
+  });
+
+  // Time labels
+  ctx.fillStyle = "#64748b";
+  ctx.font = '10px "JetBrains Mono", monospace';
+  ctx.textAlign = "center";
+  ctx.fillText("09:30", padL + 12, h - 6);
+  ctx.fillText("11:30", padL + plotW / 2, h - 6);
+  ctx.fillText("15:00", w - padR - 14, h - 6);
+}
+
+/* ============================================================
+   BACKTEST & EQUITY CURVE
+   ============================================================ */
+async function runBacktest(includeGrid = false) {
+  $("bt-trades-tbody").innerHTML = `<tr><td colspan="10" class="empty-cell">正在运行历史回测...</td></tr>`;
+  try {
+    const res = await fetch("/api/backtest", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        source: state.source,
+        strategy: readStrategyParams(),
+        backtest: readBacktestParams(),
+        include_grid: includeGrid,
+      }),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    showNotice(data.notice);
+    state.lastBacktest = data.report;
+    renderBacktestReport(data.report, data.grid || []);
+  } catch (err) {
+    showNotice(`回测失败：${err.message}`);
+  }
+}
+
+function renderBacktestReport(rep, grid) {
+  $("bt-win-rate").innerHTML = `<span class="text-amber">${rep.win_rate_pct.toFixed(1)}%</span>`;
+  $("bt-pl-ratio").textContent = rep.profit_loss_ratio.toFixed(2);
+  $("bt-total-ret").innerHTML = fmtPct(rep.total_return_pct);
+  $("bt-max-dd").innerHTML = `<span class="text-down">-${rep.max_drawdown_pct.toFixed(2)}%</span>`;
+  $("bt-trades-count").textContent = `${rep.total_trades} (${rep.win_count}胜/${rep.loss_count}负)`;
+  $("bt-avg-ret").innerHTML = fmtPct(rep.avg_return_pct);
+  $("bt-final-cap").textContent = `期末净值：¥${rep.final_capital.toLocaleString("zh-CN", { minimumFractionDigits: 2 })}`;
+
+  // Buy-day breakdown bars
+  const barsEl = $("buy-day-bars");
+  if (!rep.by_buy_day?.length) {
+    barsEl.innerHTML = `<div class="muted">暂无交易记录</div>`;
+  } else {
+    barsEl.innerHTML = rep.by_buy_day
+      .map(
+        (d) => `
+      <div class="day-stat-row">
+        <div class="day-stat-head">
+          <strong>启动第 ${d.buy_day_num} 日 (${d.trades} 笔)</strong>
+          <span>胜率 <strong class="text-amber">${d.win_rate_pct.toFixed(1)}%</strong> · 均收益 ${fmtPct(d.avg_return_pct)}</span>
+        </div>
+        <div class="day-bar-track">
+          <div class="day-bar-fill" style="width: ${Math.min(100, d.win_rate_pct)}%"></div>
+        </div>
+      </div>
+    `
+      )
+      .join("");
+  }
+
+  // Trades table
+  const tbody = $("bt-trades-tbody");
+  if (!rep.trades?.length) {
+    tbody.innerHTML = `<tr><td colspan="10" class="empty-cell">当前参数组合未触发历史B点交易</td></tr>`;
+  } else {
+    tbody.innerHTML = rep.trades
+      .map(
+        (t) => `
+      <tr>
+        <td class="muted">${t.buy_date}</td>
+        <td><strong>${t.name}</strong> <span class="muted">${t.symbol}</span></td>
+        <td>${t.consecutive_limit_ups}板 / <span class="text-amber">第${t.buy_day_num}日</span></td>
+        <td>${t.entry_price.toFixed(2)}</td>
+        <td class="muted">${t.exit_date}</td>
+        <td>${t.exit_price.toFixed(2)}</td>
+        <td>${t.hold_days_actual}天</td>
+        <td>${(t.position_ratio * 100).toFixed(0)}%</td>
+        <td>${fmtPct(t.return_pct)}</td>
+        <td class="muted">${t.exit_reason}</td>
+      </tr>
+    `
+      )
+      .join("");
+  }
+
+  renderEquityCurve(rep.equity_curve || []);
+
+  // Grid table
+  const gridPanel = $("grid-panel");
+  if (grid.length) {
+    gridPanel.classList.remove("hidden");
+    $("bt-grid-tbody").innerHTML = grid
+      .slice(0, 15)
+      .map(
+        (g) => `
+      <tr data-bstart="${g.buy_window_start}" data-amp="${g.min_amplitude_pct}" data-hold="${g.hold_days}">
+        <td>第 ${g.buy_window_start} 日起</td>
+        <td>≥ ${g.min_amplitude_pct.toFixed(1)}%</td>
+        <td>${g.hold_days} 天</td>
+        <td>${g.total_trades}</td>
+        <td class="text-amber">${g.win_rate_pct.toFixed(1)}%</td>
+        <td>${g.profit_loss_ratio.toFixed(2)}</td>
+        <td>${fmtPct(g.avg_return_pct)}</td>
+        <td>${fmtPct(g.total_return_pct)}</td>
+      </tr>
+    `
+      )
+      .join("");
+
+    $("bt-grid-tbody").querySelectorAll("tr[data-bstart]").forEach((tr) => {
+      tr.addEventListener("click", () => {
+        $("p-buy_window_start").value = tr.dataset.bstart;
+        $("p-min_amplitude_pct").value = tr.dataset.amp;
+        $("bt-hold_days").value = tr.dataset.hold;
+        syncParamLabels();
+        runBacktest(false);
+      });
+    });
+  } else {
+    gridPanel.classList.add("hidden");
+  }
+}
+
+function renderEquityCurve(points) {
+  const canvas = $("equity-canvas");
+  const { ctx, w, h } = setupCanvas(canvas);
+  ctx.clearRect(0, 0, w, h);
+  if (points.length < 2) return;
+
+  const padL = 64;
+  const padR = 16;
+  const padT = 18;
+  const padB = 24;
+  const plotW = w - padL - padR;
+  const plotH = h - padT - padB;
+
+  let minE = Infinity;
+  let maxE = -Infinity;
+  for (const p of points) {
+    minE = Math.min(minE, p.equity);
+    maxE = Math.max(maxE, p.equity);
+  }
+  const margin = (maxE - minE) * 0.15 || 2000;
+  minE -= margin;
+  maxE += margin;
+
+  const xAt = (i) => padL + (i / (points.length - 1)) * plotW;
+  const yAt = (e) => padT + ((maxE - e) / (maxE - minE)) * plotH;
+
+  // Grid lines
+  ctx.strokeStyle = "rgba(148, 163, 184, 0.12)";
+  ctx.fillStyle = "#64748b";
+  ctx.font = '10px "JetBrains Mono", monospace';
+  ctx.textAlign = "right";
+  for (let i = 0; i <= 3; i++) {
+    const val = minE + ((maxE - minE) * i) / 3;
+    const y = yAt(val);
+    ctx.beginPath();
+    ctx.moveTo(padL, y);
+    ctx.lineTo(w - padR, y);
+    ctx.stroke();
+    ctx.fillText(`¥${Math.round(val).toLocaleString()}`, padL - 6, y + 3);
+  }
+
+  // Area fill
+  ctx.beginPath();
+  points.forEach((p, i) => {
+    const x = xAt(i);
+    const y = yAt(p.equity);
+    if (i === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  });
+  ctx.lineTo(xAt(points.length - 1), padT + plotH);
+  ctx.lineTo(xAt(0), padT + plotH);
+  ctx.closePath();
+  ctx.fillStyle = "rgba(239, 68, 68, 0.12)";
+  ctx.fill();
+
+  // Line
+  ctx.beginPath();
+  points.forEach((p, i) => {
+    const x = xAt(i);
+    const y = yAt(p.equity);
+    if (i === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  });
+  ctx.strokeStyle = "#ef4444";
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  // Points
+  points.forEach((p, i) => {
+    ctx.beginPath();
+    ctx.arc(xAt(i), yAt(p.equity), 3, 0, Math.PI * 2);
+    ctx.fillStyle = "#f59e0b";
+    ctx.fill();
+  });
+
+  // X Labels
+  ctx.fillStyle = "#64748b";
+  ctx.textAlign = "center";
+  ctx.fillText(points[0].date, xAt(0) + 12, h - 6);
+  ctx.fillText(points[points.length - 1].date, xAt(points.length - 1) - 18, h - 6);
+}
+
+/* ============================================================
+   EVENT WIRING
+   ============================================================ */
+function initEvents() {
+  // Tabs
+  document.querySelectorAll(".nav-tab").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll(".nav-tab").forEach((b) => b.classList.remove("active"));
+      document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
+      btn.classList.add("active");
+      const tab = btn.dataset.tab;
+      $(`panel-${tab}`).classList.add("active");
+      if (tab === "backtest" && !state.lastBacktest) {
+        runBacktest(false);
+      } else if (tab === "backtest" && state.lastBacktest) {
+        renderEquityCurve(state.lastBacktest.equity_curve || []);
+      } else if (tab === "screener") {
+        renderKlineChart();
+        renderIntradayChart();
+      }
+    });
+  });
+
+  // Source switch
+  document.querySelectorAll(".src-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll(".src-btn").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      state.source = btn.dataset.source;
+      state.lastBacktest = null;
+      runScan();
+    });
+  });
+
+  // Status filter pills
+  document.querySelectorAll("#status-filter-pills .pill").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll("#status-filter-pills .pill").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      state.statusFilter = btn.dataset.filter;
+      renderScanTable();
+    });
+  });
+
+  // Sidebar parameter sliders
+  document.querySelectorAll(".sidebar input").forEach((el) => {
+    el.addEventListener("input", syncParamLabels);
+  });
+
+  $("btn-reset-params").addEventListener("click", () => {
+    $("p-hot_rank_top_n").value = DEFAULT_PARAMS.hot_rank_top_n;
+    $("p-origin_lookback_days").value = DEFAULT_PARAMS.origin_lookback_days;
+    $("p-min_origin_vol_ratio").value = DEFAULT_PARAMS.min_origin_vol_ratio;
+    $("p-max_origin_vol_ratio").value = DEFAULT_PARAMS.max_origin_vol_ratio;
+    $("p-cycle_days").value = DEFAULT_PARAMS.cycle_days;
+    $("p-max_cycles").value = DEFAULT_PARAMS.max_cycles;
+    $("p-min_consecutive_limit_ups").value = DEFAULT_PARAMS.min_consecutive_limit_ups;
+    $("p-buy_window_start").value = DEFAULT_PARAMS.buy_window_start;
+    $("p-buy_window_end").value = DEFAULT_PARAMS.buy_window_end;
+    $("p-min_amplitude_pct").value = DEFAULT_PARAMS.min_amplitude_pct;
+    $("p-require_below_zero_close").checked = DEFAULT_PARAMS.require_below_zero_close;
+    $("p-exclude_pure_one_word_boards").checked = DEFAULT_PARAMS.exclude_pure_one_word_boards;
+    syncParamLabels();
+    runScan();
+  });
+
+  $("btn-apply-scan").addEventListener("click", () => {
+    runScan();
+    if ($("panel-backtest").classList.contains("active")) {
+      runBacktest(false);
+    }
+  });
+
+  // Quick symbol search
+  $("quick-search-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const sym = $("symbol-input").value.trim();
+    if (!sym) return;
+    loadStockDetail(sym);
+  });
+
+  // Backtest buttons
+  $("btn-run-backtest").addEventListener("click", () => runBacktest(false));
+  $("btn-run-grid").addEventListener("click", () => runBacktest(true));
+
+  // K-line hover crosshair
+  const kCanvas = $("kline-canvas");
+  kCanvas.addEventListener("mousemove", (e) => {
+    if (!state.detailPayload?.bars?.length) return;
+    const rect = kCanvas.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const padL = 52;
+    const padR = 14;
+    const plotW = rect.width - padL - padR;
+    const visibleLen = Math.min(42, state.detailPayload.bars.length);
+    const idx = Math.floor(((x - padL) / plotW) * visibleLen);
+    if (idx >= 0 && idx < visibleLen && idx !== state.hoverIdx) {
+      state.hoverIdx = idx;
+      renderKlineChart();
+    }
+  });
+  kCanvas.addEventListener("mouseleave", () => {
+    state.hoverIdx = -1;
+    renderKlineChart();
+  });
+
+  window.addEventListener("resize", () => {
+    renderKlineChart();
+    renderIntradayChart();
+    if (state.lastBacktest) renderEquityCurve(state.lastBacktest.equity_curve || []);
+  });
+}
+
+syncParamLabels();
+initEvents();
+runScan();

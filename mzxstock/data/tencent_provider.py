@@ -1,0 +1,247 @@
+"""Real-time A-share data provider powered by Tencent Finance (腾讯财经) APIs."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+import json
+from pathlib import Path
+from typing import Optional
+import pandas as pd
+import requests
+
+from mzxstock.data.akshare_provider import HotStockInfo
+
+
+class TencentProvider:
+    """Fetches real-time A-share hot/active stocks, qfq daily K-lines, and 1-min intraday via Tencent Finance."""
+
+    HEADERS = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+        ),
+        "Referer": "https://gu.qq.com/",
+    }
+
+    def __init__(self, cache_dir: Optional[Path] = None, cache_ttl_minutes: int = 5) -> None:
+        self.cache_dir = cache_dir or (Path.cwd() / ".mzxstock_cache")
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.cache_ttl = timedelta(minutes=cache_ttl_minutes)
+        self.session = requests.Session()
+        self.session.headers.update(self.HEADERS)
+
+    @staticmethod
+    def _clean_symbol(raw: str) -> str:
+        s = str(raw).strip().lower()
+        for prefix in ("sh", "sz", "bj"):
+            if s.startswith(prefix):
+                s = s[2:]
+        if "." in s:
+            s = s.split(".")[0]
+        return s.zfill(6) if s.isdigit() else s
+
+    @classmethod
+    def _to_tx_code(cls, symbol: str) -> str:
+        raw = str(symbol).strip().lower()
+        if raw.startswith(("sh", "sz", "bj")):
+            return raw
+        code = cls._clean_symbol(raw)
+        if code.startswith(("6", "9")):
+            return f"sh{code}"
+        if code.startswith(("8", "4", "92")):
+            return f"bj{code}"
+        return f"sz{code}"
+
+    def _cache_path(self, key: str) -> Path:
+        safe = "".join(c if c.isalnum() or c in ("_", "-") else "_" for c in key)
+        return self.cache_dir / f"tx_{safe}.json"
+
+    def _read_cache(self, key: str) -> Optional[dict | list]:
+        p = self._cache_path(key)
+        if not p.exists():
+            return None
+        mtime = datetime.fromtimestamp(p.stat().st_mtime)
+        if datetime.now() - mtime > self.cache_ttl:
+            return None
+        try:
+            return json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+
+    def _write_cache(self, key: str, payload: dict | list) -> None:
+        try:
+            self._cache_path(key).write_text(
+                json.dumps(payload, ensure_ascii=False), encoding="utf-8"
+            )
+        except Exception:
+            pass
+
+    def _fetch_board_rank(self, sort_type: str, count: int) -> list[dict]:
+        url = (
+            "https://proxy.finance.qq.com/cgi/cgi-bin/rank/hs/getBoardRankList"
+            f"?_appver=11.17.0&board_code=aStock&sort_type={sort_type}"
+            f"&direct=down&offset=0&count={count}"
+        )
+        r = self.session.get(url, timeout=8)
+        r.raise_for_status()
+        data = r.json()
+        if data.get("code") != 0:
+            raise RuntimeError(f"Tencent rank error ({sort_type}): {data.get('msg')}")
+        return data.get("data", {}).get("rank_list", [])
+
+    def get_hot_stocks(self, top_n: int = 30) -> list[HotStockInfo]:
+        """
+        Build live A-share hot pool by combining Tencent's top gainers/limit-up leaders
+        (priceRatio) and top money-flow/turnover stocks (turnover).
+        """
+        cache_key = f"hot_pool_{top_n}"
+        cached = self._read_cache(cache_key)
+        if isinstance(cached, list) and cached:
+            return [HotStockInfo(**item) for item in cached[:top_n]]
+
+        half = max(10, top_n // 2 + 5)
+        gainers = self._fetch_board_rank("priceRatio", half)
+        turnover = self._fetch_board_rank("turnover", half)
+
+        merged: list[HotStockInfo] = []
+        seen: set[str] = set()
+
+        # Interleave strong gainers & high-turnover leaders (exclude BJ if desired? keep all A-shares, prioritize non-ST)
+        combined = []
+        for i in range(max(len(gainers), len(turnover))):
+            if i < len(gainers):
+                combined.append(("涨幅领涨", gainers[i]))
+            if i < len(turnover):
+                combined.append(("资金热榜", turnover[i]))
+
+        rank = 1
+        for tag, item in combined:
+            tx_code = str(item.get("code", ""))
+            code = self._clean_symbol(tx_code)
+            name = str(item.get("name", "")).strip()
+            if not code or code in seen:
+                continue
+            # Skip ST / delisting / newly listed N/C stocks with no 30-day history
+            if "ST" in name.upper() or name.startswith(("N", "C")):
+                continue
+            seen.add(code)
+            merged.append(
+                HotStockInfo(
+                    symbol=code,
+                    name=name,
+                    sector=f"腾讯·{tag}",
+                    hot_rank=rank,
+                )
+            )
+            rank += 1
+            if len(merged) >= top_n:
+                break
+
+        if not merged:
+            raise RuntimeError("腾讯财经实时榜单返回为空")
+
+        self._write_cache(cache_key, [s.__dict__ for s in merged])
+        return merged
+
+    def get_kline(self, symbol: str, days: int = 60) -> pd.DataFrame:
+        """Fetch forward-adjusted (qfq) daily OHLCV K-line from Tencent Finance."""
+        tx_code = self._to_tx_code(symbol)
+        cache_key = f"kline_{tx_code}_{days}"
+        cached = self._read_cache(cache_key)
+        if isinstance(cached, list) and cached:
+            return pd.DataFrame(cached)
+
+        url = (
+            "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
+            f"?param={tx_code},day,,,{days},qfq"
+        )
+        r = self.session.get(url, timeout=8)
+        r.raise_for_status()
+        payload = r.json()
+        stock_data = payload.get("data", {}).get(tx_code, {})
+        raw_bars = stock_data.get("qfqday") or stock_data.get("day") or []
+        if not raw_bars:
+            return pd.DataFrame()
+
+        # Tencent format: [date, open, close, high, low, volume, ...]
+        rows = []
+        for item in raw_bars:
+            if len(item) < 6:
+                continue
+            rows.append(
+                {
+                    "date": str(item[0]),
+                    "open": float(item[1]),
+                    "close": float(item[2]),
+                    "high": float(item[3]),
+                    "low": float(item[4]),
+                    "volume": float(item[5]),
+                }
+            )
+        df = pd.DataFrame(rows)
+        if df.empty:
+            return df
+
+        df["pct_chg"] = df["close"].pct_change().fillna(0.0) * 100.0
+        df["pct_chg"] = df["pct_chg"].round(2)
+        self._write_cache(cache_key, df.to_dict(orient="records"))
+        return df
+
+    def get_intraday(self, symbol: str) -> dict:
+        """Fetch real-time 1-minute intraday ticks from Tencent Finance."""
+        tx_code = self._to_tx_code(symbol)
+        cache_key = f"intraday_{tx_code}"
+        cached = self._read_cache(cache_key)
+        if isinstance(cached, dict) and cached.get("ticks"):
+            return cached
+
+        url = f"https://proxy.finance.qq.com/ifzqgtimg/appstock/app/minute/query?code={tx_code}"
+        r = self.session.get(url, timeout=8)
+        r.raise_for_status()
+        payload = r.json()
+        stock_data = payload.get("data", {}).get(tx_code, {})
+        min_info = stock_data.get("data", {})
+        raw_lines = min_info.get("data", [])
+        trade_date = str(min_info.get("date", ""))
+        if len(trade_date) == 8:
+            trade_date = f"{trade_date[:4]}-{trade_date[4:6]}-{trade_date[6:]}"
+
+        qt = stock_data.get("qt", {}).get(tx_code, [])
+        prev_close = float(qt[4]) if len(qt) > 4 and qt[4] else 0.0
+
+        ticks = []
+        prev_cum_vol = 0.0
+        for line in raw_lines:
+            parts = str(line).split()
+            if len(parts) < 4:
+                continue
+            t_raw, px_s, cum_vol_s, cum_amt_s = parts[0], parts[1], parts[2], parts[3]
+            px = float(px_s)
+            cum_vol = float(cum_vol_s)
+            cum_amt = float(cum_amt_s)
+            bar_vol = max(0.0, cum_vol - prev_cum_vol)
+            prev_cum_vol = cum_vol
+            # Tencent volume is in lots (手 = 100 shares)
+            avg_px = round(cum_amt / (cum_vol * 100.0), 2) if cum_vol > 0 else px
+            if prev_close <= 0:
+                prev_close = px
+            t_fmt = f"{t_raw[:2]}:{t_raw[2:]}" if len(t_raw) == 4 else t_raw
+            ticks.append(
+                {
+                    "time": t_fmt,
+                    "price": round(px, 2),
+                    "avg_price": avg_px,
+                    "volume": int(bar_vol),
+                    "pct_chg": round((px - prev_close) / prev_close * 100.0, 2),
+                }
+            )
+
+        result = {
+            "symbol": self._clean_symbol(symbol),
+            "date": trade_date,
+            "prev_close": round(prev_close, 2),
+            "ticks": ticks,
+        }
+        if ticks:
+            self._write_cache(cache_key, result)
+        return result

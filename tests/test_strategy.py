@@ -1,0 +1,81 @@
+"""Unit and API tests for mzxstock 龙头首阴 screener and backtester."""
+
+from fastapi.testclient import TestClient
+
+from mzxstock.backtest.engine import run_backtest, run_param_grid
+from mzxstock.config import BacktestParams, StrategyParams
+from mzxstock.data.sample_data import SampleDataProvider
+from mzxstock.strategy.first_yin import analyze_stock
+from mzxstock.web.app import app
+
+
+def test_dongfang_haiyang_classic_first_yin():
+    """东方海洋 (002086) should trigger BUY_SIGNAL on Day 6 after 4 consecutive limit-ups."""
+    provider = SampleDataProvider()
+    df = provider.get_kline("002086")
+    res, _ = analyze_stock(df, symbol="002086", name="东方海洋", params=StrategyParams(), hot_rank=2)
+    assert res.status == "BUY_SIGNAL"
+    assert res.signal is not None
+    assert 1.5 <= res.signal.origin_vol_ratio <= 3.0
+    assert res.signal.consecutive_limit_ups == 4
+    assert res.signal.buy_day_num == 6
+    assert res.signal.suggested_position == "1/2仓"
+
+
+def test_xinhua_chuanmei_one_word_filtered():
+    """新华传媒 (600825) pure one-word boards should be filtered out."""
+    provider = SampleDataProvider()
+    df = provider.get_kline("600825")
+    res, _ = analyze_stock(df, symbol="600825", name="新华传媒", params=StrategyParams(), hot_rank=6)
+    assert res.status == "FILTERED"
+    assert "一字" in (res.filter_reason or "")
+
+
+def test_over_3x_volume_origin_filtered():
+    """中公教育 (002607) >3x volume at first limit-up should be filtered out."""
+    provider = SampleDataProvider()
+    df = provider.get_kline("002607")
+    res, _ = analyze_stock(df, symbol="002607", name="中公教育", params=StrategyParams(), hot_rank=21)
+    assert res.status == "FILTERED"
+    assert "爆量" in (res.filter_reason or "")
+
+
+def test_backtest_and_grid():
+    provider = SampleDataProvider()
+    pool = [
+        (s.symbol, s.name, s.sector, s.hot_rank, provider.get_kline(s.symbol))
+        for s in provider.get_hot_stocks(30)
+    ]
+    report = run_backtest(pool, StrategyParams(), BacktestParams())
+    assert report.total_trades >= 5
+    assert report.win_rate_pct > 50.0
+    assert len(report.by_buy_day) >= 3
+    assert len(report.equity_curve) == report.total_trades + 1
+
+    grid = run_param_grid(pool, StrategyParams(), BacktestParams())
+    assert len(grid) == 27
+
+
+def test_fastapi_endpoints():
+    client = TestClient(app)
+    r_health = client.get("/api/health")
+    assert r_health.status_code == 200
+
+    r_scan = client.post("/api/scan", json={"source": "sample"})
+    assert r_scan.status_code == 200
+    scan_data = r_scan.json()
+    assert scan_data["total"] == 12
+    assert scan_data["counts"]["BUY_SIGNAL"] >= 5
+
+    r_detail = client.post("/api/stock/002086", json={"source": "sample"})
+    assert r_detail.status_code == 200
+    detail = r_detail.json()
+    assert detail["analysis"]["status"] == "BUY_SIGNAL"
+    assert len(detail["bars"]) > 20
+    assert len(detail["intraday"]["ticks"]) > 50
+
+    r_bt = client.post("/api/backtest", json={"source": "sample", "include_grid": True})
+    assert r_bt.status_code == 200
+    bt_data = r_bt.json()
+    assert bt_data["report"]["total_trades"] >= 5
+    assert len(bt_data["grid"]) == 27
