@@ -43,6 +43,10 @@ else
   .venv/bin/pip install -r requirements.txt -q
 
   echo "[2/3] 配置 systemd 开机自启服务 mzxstock.service..."
+  ENV_FILE="${APP_DIR}/.env"
+  if [ -f "${ENV_FILE}" ]; then
+    chmod 600 "${ENV_FILE}"
+  fi
   SERVICE_FILE="/etc/systemd/system/mzxstock.service"
   sudo tee "${SERVICE_FILE}" >/dev/null <<EOF
 [Unit]
@@ -54,6 +58,7 @@ Type=simple
 User=$(whoami)
 WorkingDirectory=${APP_DIR}
 Environment="TZ=Asia/Shanghai"
+EnvironmentFile=-${ENV_FILE}
 ExecStart=${APP_DIR}/.venv/bin/uvicorn mzxstock.web.app:app --host 0.0.0.0 --port ${PORT}
 Restart=always
 RestartSec=3

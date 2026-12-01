@@ -79,3 +79,28 @@ def test_fastapi_endpoints():
     bt_data = r_bt.json()
     assert bt_data["report"]["total_trades"] >= 5
     assert len(bt_data["grid"]) == 27
+
+
+def test_security_hardening(monkeypatch):
+    client = TestClient(app)
+
+    # OpenAPI docs disabled by default
+    assert client.get("/docs").status_code == 404
+
+    # Invalid symbol rejected with 400
+    bad = client.post("/api/stock/abc123", json={"source": "sample"})
+    assert bad.status_code == 400
+
+    # Security headers present
+    r_ok = client.get("/api/health")
+    assert r_ok.headers.get("x-content-type-options") == "nosniff"
+    assert r_ok.headers.get("x-frame-options") == "DENY"
+
+    # Basic Auth enforced when MZXSTOCK_PASSWORD is set
+    monkeypatch.setenv("MZXSTOCK_USER", "trader")
+    monkeypatch.setenv("MZXSTOCK_PASSWORD", "s3cr3t!")
+    assert client.post("/api/scan", json={"source": "sample"}).status_code == 401
+    assert client.post("/api/scan", json={"source": "sample"}, auth=("trader", "wrong")).status_code == 401
+    assert client.post("/api/scan", json={"source": "sample"}, auth=("trader", "s3cr3t!")).status_code == 200
+    # /api/health remains accessible for health checks
+    assert client.get("/api/health").status_code == 200

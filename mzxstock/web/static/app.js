@@ -31,6 +31,15 @@ const state = {
 
 const $ = (id) => document.getElementById(id);
 
+function escHtml(val) {
+  return String(val ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
 function readStrategyParams() {
   const bStart = Number($("p-buy_window_start").value);
   const bEnd = Math.max(bStart + 1, Number($("p-buy_window_end").value));
@@ -95,7 +104,7 @@ function badgeForStatus(status, label) {
     FILTERED: "badge-filtered",
     WATCH: "badge-watch",
   };
-  return `<span class="badge ${clsMap[status] || "badge-watch"}">${label}</span>`;
+  return `<span class="badge ${clsMap[status] || "badge-watch"}">${escHtml(label)}</span>`;
 }
 
 function fmtPct(v) {
@@ -160,15 +169,15 @@ function renderScanTable() {
       const consec = sig && sig.consecutive_limit_ups ? `${sig.consecutive_limit_ups}板` : "-";
       const bday = sig && sig.buy_day_num ? `第${sig.buy_day_num}日` : "-";
       const score = sig && sig.score ? sig.score.toFixed(1) : "-";
-      const pos = sig ? sig.suggested_position : "-";
+      const pos = sig ? escHtml(sig.suggested_position) : "-";
       const selected = item.symbol === state.selectedSymbol ? "selected" : "";
       return `
-        <tr class="${selected}" data-symbol="${item.symbol}" data-name="${item.name}" data-sector="${item.sector || ""}" data-rank="${item.hot_rank || ""}">
-          <td class="muted">#${item.hot_rank || "-"}</td>
+        <tr class="${selected}" data-symbol="${escHtml(item.symbol)}" data-name="${escHtml(item.name)}" data-sector="${escHtml(item.sector || "")}" data-rank="${escHtml(item.hot_rank || "")}">
+          <td class="muted">#${escHtml(item.hot_rank || "-")}</td>
           <td>
             <div class="stock-cell">
-              <span class="stock-name">${item.name}</span>
-              <span class="stock-code">${item.symbol} · ${item.sector || "A股"}</span>
+              <span class="stock-name">${escHtml(item.name)}</span>
+              <span class="stock-code">${escHtml(item.symbol)} · ${escHtml(item.sector || "A股")}</span>
             </div>
           </td>
           <td>${badgeForStatus(item.status, item.status_label)}</td>
@@ -216,12 +225,12 @@ async function loadStockDetail(symbol, name = "", sector = "", hotRank = null) {
 
     const a = payload.analysis;
     $("detail-title").textContent = `${a.name} (${a.symbol})`;
-    $("detail-meta").innerHTML = `${a.sector || "A股"} · 最新 ${a.latest_close.toFixed(2)} (${fmtPct(a.latest_pct_chg)}) · ${badgeForStatus(a.status, a.status_label)}`;
+    $("detail-meta").innerHTML = `${escHtml(a.sector || "A股")} · 最新 ${a.latest_close.toFixed(2)} (${fmtPct(a.latest_pct_chg)}) · ${badgeForStatus(a.status, a.status_label)}`;
 
     const reasons = a.signal?.reasons?.length
       ? a.signal.reasons
       : [a.summary || "暂未触发龙头首阴形态"];
-    $("signal-reasons").innerHTML = reasons.map((r) => `<li>${r}</li>`).join("");
+    $("signal-reasons").innerHTML = reasons.map((r) => `<li>${escHtml(r)}</li>`).join("");
 
     renderKlineChart();
     renderIntradayChart();

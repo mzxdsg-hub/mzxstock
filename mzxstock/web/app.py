@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import base64
+from collections import defaultdict, deque
+import os
 from pathlib import Path
+import re
+import secrets
+import time
 from typing import Literal, Optional
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -18,13 +24,80 @@ from mzxstock.data.tencent_provider import TencentProvider
 from mzxstock.strategy.first_yin import analyze_stock
 
 STATIC_DIR = Path(__file__).parent / "static"
+SYMBOL_RE = re.compile(r"^\d{6}$")
 
-app = FastAPI(title="mzxstock · 龙头首阴量化看板", version="0.1.0")
+_enable_docs = os.getenv("MZXSTOCK_ENABLE_DOCS", "0") == "1"
+app = FastAPI(
+    title="mzxstock · 龙头首阴量化看板",
+    version="0.1.0",
+    docs_url="/docs" if _enable_docs else None,
+    redoc_url="/redoc" if _enable_docs else None,
+    openapi_url="/openapi.json" if _enable_docs else None,
+)
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 _sample_provider = SampleDataProvider()
 _tencent_provider = TencentProvider()
 _akshare_provider = AKShareProvider()
+
+# In-memory sliding-window rate limiter per client IP
+_rate_buckets: dict[str, deque[float]] = defaultdict(deque)
+
+
+def _client_ip(request: Request) -> str:
+    xff = request.headers.get("x-forwarded-for")
+    if xff:
+        return xff.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+@app.middleware("http")
+async def security_middleware(request: Request, call_next):
+    path = request.url.path
+
+    # 1. Optional HTTP Basic Auth (enabled whenever MZXSTOCK_PASSWORD is set)
+    expected_pw = os.getenv("MZXSTOCK_PASSWORD", "")
+    if expected_pw and path != "/api/health":
+        expected_user = os.getenv("MZXSTOCK_USER", "admin")
+        auth_header = request.headers.get("authorization", "")
+        authorized = False
+        if auth_header.startswith("Basic "):
+            try:
+                decoded = base64.b64decode(auth_header[6:].strip()).decode("utf-8")
+                user, sep, pw = decoded.partition(":")
+                if sep and secrets.compare_digest(user, expected_user) and secrets.compare_digest(pw, expected_pw):
+                    authorized = True
+            except Exception:
+                authorized = False
+        if not authorized:
+            return Response(
+                content="Authentication required",
+                status_code=401,
+                headers={"WWW-Authenticate": 'Basic realm="mzxstock"'},
+            )
+
+    # 2. Per-IP sliding-window rate limit on compute/upstream API endpoints
+    if path.startswith("/api/") and path != "/api/health":
+        limit = int(os.getenv("MZXSTOCK_RATE_LIMIT_PER_MIN", "30"))
+        if limit > 0:
+            now = time.monotonic()
+            ip = _client_ip(request)
+            bucket = _rate_buckets[ip]
+            while bucket and now - bucket[0] > 60.0:
+                bucket.popleft()
+            if len(bucket) >= limit:
+                return JSONResponse(
+                    status_code=429,
+                    content={"detail": "请求过于频繁，请稍后再试"},
+                    headers={"Retry-After": "60"},
+                )
+            bucket.append(now)
+
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    return response
 
 
 class ScanRequest(BaseModel):
@@ -134,6 +207,8 @@ def api_scan(req: ScanRequest):
 @app.post("/api/stock/{symbol}")
 def api_stock_detail(symbol: str, req: StockDetailRequest):
     code = symbol.strip()
+    if not SYMBOL_RE.fullmatch(code):
+        raise HTTPException(status_code=400, detail="股票代码格式无效，请输入6位数字A股代码")
     actual_source = req.source
     notice: Optional[str] = None
     name = req.name
