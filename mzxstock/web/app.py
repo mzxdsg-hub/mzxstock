@@ -132,7 +132,7 @@ def _load_dataset_pool(source: Literal["sample", "live"], top_n: int):
             try:
                 hot = provider.get_hot_stocks(top_n=top_n)
                 pool = []
-                with ThreadPoolExecutor(max_workers=10) as ex:
+                with ThreadPoolExecutor(max_workers=3) as ex:
                     fut_map = {ex.submit(provider.get_kline, s.symbol, 90): s for s in hot}
                     for fut in as_completed(fut_map):
                         s = fut_map[fut]

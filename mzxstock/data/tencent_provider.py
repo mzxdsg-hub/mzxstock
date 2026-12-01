@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+import threading
+import time
 from typing import Optional
 import pandas as pd
 import requests
 
 from mzxstock.data.akshare_provider import HotStockInfo
+
+_CST = timezone(timedelta(hours=8))
 
 
 class TencentProvider:
@@ -23,12 +27,45 @@ class TencentProvider:
         "Referer": "https://gu.qq.com/",
     }
 
-    def __init__(self, cache_dir: Optional[Path] = None, cache_ttl_minutes: int = 5) -> None:
+    def __init__(
+        self,
+        cache_dir: Optional[Path] = None,
+        cache_ttl_minutes: int = 5,
+        min_request_interval_sec: float = 0.22,
+    ) -> None:
         self.cache_dir = cache_dir or (Path.cwd() / ".mzxstock_cache")
         self.cache_dir.mkdir(parents=True, exist_ok=True)
-        self.cache_ttl = timedelta(minutes=cache_ttl_minutes)
+        self.cache_ttl_minutes = cache_ttl_minutes
+        self.min_interval = min_request_interval_sec
+        self._rate_lock = threading.Lock()
+        self._last_req_ts = 0.0
         self.session = requests.Session()
         self.session.headers.update(self.HEADERS)
+
+    def _gentle_get(self, url: str, timeout: int = 8) -> requests.Response:
+        """Rate-limited GET so outbound traffic stays polite (~4-5 req/s max)."""
+        with self._rate_lock:
+            wait = self.min_interval - (time.monotonic() - self._last_req_ts)
+            if wait > 0:
+                time.sleep(wait)
+            self._last_req_ts = time.monotonic()
+        r = requests.get(url, headers=self.HEADERS, timeout=timeout)
+        r.raise_for_status()
+        return r
+
+    @staticmethod
+    def _is_market_hours() -> bool:
+        """Return True during A-share trading window (Mon-Fri 09:20-15:10 CST)."""
+        now = datetime.now(_CST)
+        if now.weekday() >= 5:
+            return False
+        hhmm = now.hour * 100 + now.minute
+        return 920 <= hhmm <= 1510
+
+    def _effective_ttl(self, intraday: bool = False) -> timedelta:
+        if not self._is_market_hours():
+            return timedelta(minutes=60)
+        return timedelta(minutes=2 if intraday else self.cache_ttl_minutes)
 
     @staticmethod
     def _clean_symbol(raw: str) -> str:
@@ -56,12 +93,12 @@ class TencentProvider:
         safe = "".join(c if c.isalnum() or c in ("_", "-") else "_" for c in key)
         return self.cache_dir / f"tx_{safe}.json"
 
-    def _read_cache(self, key: str) -> Optional[dict | list]:
+    def _read_cache(self, key: str, intraday: bool = False) -> Optional[dict | list]:
         p = self._cache_path(key)
         if not p.exists():
             return None
         mtime = datetime.fromtimestamp(p.stat().st_mtime)
-        if datetime.now() - mtime > self.cache_ttl:
+        if datetime.now() - mtime > self._effective_ttl(intraday=intraday):
             return None
         try:
             return json.loads(p.read_text(encoding="utf-8"))
@@ -82,8 +119,7 @@ class TencentProvider:
             f"?_appver=11.17.0&board_code=aStock&sort_type={sort_type}"
             f"&direct=down&offset=0&count={count}"
         )
-        r = self.session.get(url, timeout=8)
-        r.raise_for_status()
+        r = self._gentle_get(url, timeout=8)
         data = r.json()
         if data.get("code") != 0:
             raise RuntimeError(f"Tencent rank error ({sort_type}): {data.get('msg')}")
@@ -155,8 +191,7 @@ class TencentProvider:
             "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/fqkline/get"
             f"?param={tx_code},day,,,{days},qfq"
         )
-        r = requests.get(url, headers=self.HEADERS, timeout=8)
-        r.raise_for_status()
+        r = self._gentle_get(url, timeout=8)
         payload = r.json()
         stock_data = payload.get("data", {}).get(tx_code, {})
         raw_bars = stock_data.get("qfqday") or stock_data.get("day") or []
@@ -191,8 +226,7 @@ class TencentProvider:
         """Fetch real-time Chinese stock name via qt.gtimg.cn."""
         tx_code = self._to_tx_code(symbol)
         try:
-            r = self.session.get(f"https://qt.gtimg.cn/q={tx_code}", timeout=5)
-            r.raise_for_status()
+            r = self._gentle_get(f"https://qt.gtimg.cn/q={tx_code}", timeout=5)
             text = r.text
             if '="' in text:
                 parts = text.split('="', 1)[1].split("~")
@@ -206,13 +240,12 @@ class TencentProvider:
         """Fetch real-time 1-minute intraday ticks from Tencent Finance."""
         tx_code = self._to_tx_code(symbol)
         cache_key = f"intraday_{tx_code}"
-        cached = self._read_cache(cache_key)
+        cached = self._read_cache(cache_key, intraday=True)
         if isinstance(cached, dict) and cached.get("ticks"):
             return cached
 
         url = f"https://proxy.finance.qq.com/ifzqgtimg/appstock/app/minute/query?code={tx_code}"
-        r = self.session.get(url, timeout=8)
-        r.raise_for_status()
+        r = self._gentle_get(url, timeout=8)
         payload = r.json()
         stock_data = payload.get("data", {}).get(tx_code, {})
         min_info = stock_data.get("data", {})
