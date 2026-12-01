@@ -22,15 +22,21 @@ from mzxstock.config import BacktestParams, StrategyParams
 from mzxstock.data.akshare_provider import AKShareProvider
 from mzxstock.data.sample_data import SampleDataProvider
 from mzxstock.data.tencent_provider import TencentProvider
+from mzxstock.strategy.anomaly import (
+    detect_recent_multi_board,
+    evaluate_stock_anomaly,
+    get_board_and_benchmark,
+)
 from mzxstock.strategy.first_yin import analyze_stock
 
 STATIC_DIR = Path(__file__).parent / "static"
 SYMBOL_RE = re.compile(r"^\d{6}$")
+BOARD_CODE_RE = re.compile(r"^pt\d{6,14}$")
 
 _enable_docs = os.getenv("MZXSTOCK_ENABLE_DOCS", "0") == "1"
 app = FastAPI(
     title="mzxstock · 龙头首阴量化看板",
-    version="0.1.0",
+    version="0.2.0",
     docs_url="/docs" if _enable_docs else None,
     redoc_url="/redoc" if _enable_docs else None,
     openapi_url="/openapi.json" if _enable_docs else None,
@@ -79,7 +85,7 @@ async def security_middleware(request: Request, call_next):
 
     # 2. Per-IP sliding-window rate limit on compute/upstream API endpoints
     if path.startswith("/api/") and path != "/api/health":
-        limit = int(os.getenv("MZXSTOCK_RATE_LIMIT_PER_MIN", "30"))
+        limit = int(os.getenv("MZXSTOCK_RATE_LIMIT_PER_MIN", "90"))
         if limit > 0:
             now = time.monotonic()
             ip = _client_ip(request)
@@ -312,11 +318,22 @@ def api_stock_detail(symbol: str, req: StockDetailRequest):
             }
         )
 
+    # 3-tier abnormal fluctuation evaluation (1.1.2 单股分级异动提醒)
+    bench_df = None
+    if actual_source != "sample":
+        try:
+            _, bench_code = get_board_and_benchmark(code, name)
+            bench_df = _tencent_provider.get_index_kline(bench_code, days=45)
+        except Exception:
+            bench_df = None
+    anomaly = evaluate_stock_anomaly(df, bench_df, symbol=code, name=name)
+
     return {
         "source": actual_source,
         "notice": notice,
         "analysis": analysis.model_dump(),
         "profile": profile,
+        "anomaly": anomaly.model_dump(),
         "bars": bars,
         "intraday": intraday,
     }
@@ -337,3 +354,335 @@ def api_backtest(req: BacktestRequest):
         "report": report.model_dump(),
         "grid": grid,
     }
+
+
+def _load_benchmarks() -> dict[str, object]:
+    out = {}
+    for bcode in ("sh000001", "sz399001", "sz399006", "sh000688"):
+        try:
+            out[bcode] = _tencent_provider.get_index_kline(bcode, days=45)
+        except Exception:
+            out[bcode] = None
+    return out
+
+
+# ============================================================
+# 1.1.2 异动监控（龙虎榜异动 / 监管异动 / 严重异动）
+# ============================================================
+@app.get("/api/anomalies")
+def api_anomalies(limit: int = 36):
+    limit = max(10, min(60, limit))
+    try:
+        snapshot = _tencent_provider.get_market_snapshot()
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"拉取全市场快照失败: {exc}")
+
+    # Pick high-intensity candidates across 1d gainers, 5d/10d surges, high amplitude, high turnover
+    cands_map: dict[str, dict] = {}
+    for group in (
+        sorted(snapshot, key=lambda x: abs(x["pct_chg"]), reverse=True)[:18],
+        sorted(snapshot, key=lambda x: abs(x["pct_5d"]), reverse=True)[:16],
+        sorted(snapshot, key=lambda x: abs(x["pct_10d"]), reverse=True)[:14],
+        sorted(snapshot, key=lambda x: x["amplitude_pct"], reverse=True)[:10],
+        sorted(snapshot, key=lambda x: x["turnover_rate"], reverse=True)[:10],
+    ):
+        for item in group:
+            if item["symbol"] not in cands_map and len(cands_map) < limit:
+                cands_map[item["symbol"]] = item
+
+    benchmarks = _load_benchmarks()
+    evaluated: list[dict] = []
+
+    def _eval_one(item: dict) -> Optional[dict]:
+        sym = item["symbol"]
+        try:
+            kdf = _tencent_provider.get_kline(sym, days=45)
+            if kdf.empty or len(kdf) < 3:
+                return None
+            _, bcode = get_board_and_benchmark(sym, item["name"])
+            rep = evaluate_stock_anomaly(kdf, benchmarks.get(bcode), symbol=sym, name=item["name"])
+            spark = [round(float(x), 2) for x in kdf["close"].tail(15).tolist()]
+            return {
+                "symbol": sym,
+                "name": item["name"],
+                "board_type": rep.board_type,
+                "close": item["close"],
+                "pct_chg": item["pct_chg"],
+                "speed": item["speed"],
+                "amplitude_pct": rep.amplitude_hl_l,
+                "turnover_rate": item["turnover_rate"] or rep.turnover_rate,
+                "pct_3d": rep.pct_3d,
+                "pct_5d": rep.pct_5d,
+                "pct_10d": rep.pct_10d,
+                "pct_20d": rep.pct_20d,
+                "float_mcap": item["float_mcap"],
+                "main_net_inflow_yi": item["main_net_inflow_yi"],
+                "is_consecutive": rep.is_consecutive_lu,
+                "consecutive_days": rep.consecutive_lu_days,
+                "industry": "--",
+                "reason_placeholder": "待接入归因",
+                "same_concept_lu": "--",
+                "same_concept_up": "--",
+                "highest_level": rep.highest_level,
+                "highest_label": rep.highest_label,
+                "nearest_gap_pct": rep.nearest_gap_pct,
+                "nearest_gap_desc": rep.nearest_gap_desc,
+                "lhb": rep.lhb.model_dump(),
+                "regulatory": rep.regulatory.model_dump(),
+                "severe": rep.severe.model_dump(),
+                "sparkline": spark,
+            }
+        except Exception:
+            return None
+
+    with ThreadPoolExecutor(max_workers=3) as ex:
+        futs = [ex.submit(_eval_one, it) for it in cands_map.values()]
+        for fut in as_completed(futs):
+            res = fut.result()
+            if res is not None:
+                evaluated.append(res)
+
+    lhb_list = [x for x in evaluated if x["lhb"]["triggered"] or x["lhb"]["near"]]
+    reg_list = [x for x in evaluated if x["regulatory"]["triggered"] or x["regulatory"]["near"]]
+    sev_list = [x for x in evaluated if x["severe"]["triggered"] or x["severe"]["near"]]
+
+    lhb_list.sort(key=lambda x: (not x["lhb"]["triggered"], x["lhb"]["gap_pct"] or 999, -abs(x["pct_chg"])))
+    reg_list.sort(key=lambda x: (not x["regulatory"]["triggered"], x["regulatory"]["gap_pct"] or 999, -abs(x["pct_3d"])))
+    sev_list.sort(key=lambda x: (not x["severe"]["triggered"], x["severe"]["gap_pct"] or 999, -abs(x["pct_10d"])))
+
+    return {
+        "updated_at": time.strftime("%H:%M:%S"),
+        "scanned": len(evaluated),
+        "counts": {
+            "lhb": len(lhb_list),
+            "regulatory": len(reg_list),
+            "severe": len(sev_list),
+        },
+        "lhb": lhb_list,
+        "regulatory": reg_list,
+        "severe": sev_list,
+    }
+
+
+# ============================================================
+# 1.1.3 热门题材 & 概念（前28排行 + 板块成分股）
+# ============================================================
+@app.get("/api/sectors")
+def api_sectors(board_type: Literal["hy2", "gn"] = "hy2", count: int = 28):
+    count = max(5, min(50, count))
+    try:
+        items = _tencent_provider.get_sector_rank(board_type=board_type, count=count)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"拉取热门板块失败: {exc}")
+    return {
+        "board_type": board_type,
+        "updated_at": time.strftime("%H:%M:%S"),
+        "items": items,
+    }
+
+
+@app.get("/api/sectors/{board_code}/stocks")
+def api_sector_stocks(board_code: str, limit: int = 40):
+    code = board_code.strip()
+    if not BOARD_CODE_RE.fullmatch(code):
+        raise HTTPException(status_code=400, detail="板块代码格式无效")
+    limit = max(10, min(100, limit))
+    try:
+        stocks = _tencent_provider.get_sector_constituents(code, count=limit)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"拉取板块成分股失败: {exc}")
+
+    # Annotate quick single-day anomaly tag & approximate 3d placeholder without excessive K-line calls
+    enriched = []
+    for s in stocks:
+        flags = []
+        if abs(s["pct_chg"]) >= 9.8:
+            flags.append("涨停/大涨")
+        if s["amplitude_pct"] >= 15.0:
+            flags.append("高振幅异动")
+        if s["turnover_rate"] >= 20.0:
+            flags.append("高换手异动")
+        enriched.append(
+            {
+                **s,
+                "pct_3d": None,
+                "is_consecutive": False,
+                "anomaly_tag": " / ".join(flags) if flags else "正常",
+            }
+        )
+    return {"board_code": code, "total": len(enriched), "items": enriched}
+
+
+# ============================================================
+# 1.1.5 最近多板（5日内3日收盘涨停 / >9.96%）
+# ============================================================
+@app.get("/api/multi-board")
+def api_multi_board(
+    window_days: int = 5,
+    min_boards: int = 3,
+    mode: Literal["limit_up", "pct_996"] = "limit_up",
+):
+    window_days = max(3, min(10, window_days))
+    min_boards = max(2, min(window_days, min_boards))
+    try:
+        snapshot = _tencent_provider.get_market_snapshot()
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"拉取全市场快照失败: {exc}")
+
+    # Top ~35 stocks by 5-day return cover all realistic candidates for >=3 boards in 5 days
+    candidates = sorted(snapshot, key=lambda x: x["pct_5d"], reverse=True)[:35]
+    benchmarks = _load_benchmarks()
+    hits: list[dict] = []
+
+    def _check_one(item: dict) -> Optional[dict]:
+        sym = item["symbol"]
+        try:
+            kdf = _tencent_provider.get_kline(sym, days=45)
+            mb = detect_recent_multi_board(
+                kdf,
+                symbol=sym,
+                name=item["name"],
+                window_days=window_days,
+                min_boards=min_boards,
+                mode=mode,
+            )
+            if mb is None:
+                return None
+            _, bcode = get_board_and_benchmark(sym, item["name"])
+            anom = evaluate_stock_anomaly(kdf, benchmarks.get(bcode), symbol=sym, name=item["name"])
+            return {
+                "symbol": sym,
+                "name": item["name"],
+                "close": item["close"],
+                "pct_chg": item["pct_chg"],
+                "speed": item["speed"],
+                "amplitude_pct": item["amplitude_pct"],
+                "turnover_rate": item["turnover_rate"],
+                "float_mcap": item["float_mcap"],
+                "main_net_inflow_yi": item["main_net_inflow_yi"],
+                "boards_in_window": mb["boards_in_window"],
+                "window_days": window_days,
+                "is_consecutive": mb["is_consecutive"],
+                "consecutive_days": mb["consecutive_days"],
+                "pct_3d": mb["pct_3d"],
+                "pct_5d": mb["pct_5d"],
+                "pct_10d": mb["pct_10d"],
+                "pct_20d": mb["pct_20d"],
+                "sparkline": mb["sparkline"],
+                "industry": "--",
+                "reason_placeholder": "待接入归因",
+                "same_concept_lu": "--",
+                "same_concept_up": "--",
+                "anomaly_level": anom.highest_level,
+                "anomaly_label": anom.highest_label,
+            }
+        except Exception:
+            return None
+
+    with ThreadPoolExecutor(max_workers=3) as ex:
+        futs = [ex.submit(_check_one, c) for c in candidates]
+        for fut in as_completed(futs):
+            res = fut.result()
+            if res is not None:
+                hits.append(res)
+
+    hits.sort(key=lambda x: (-x["boards_in_window"], -x["consecutive_days"], -x["pct_5d"]))
+    return {
+        "updated_at": time.strftime("%H:%M:%S"),
+        "window_days": window_days,
+        "min_boards": min_boards,
+        "mode": mode,
+        "total": len(hits),
+        "items": hits,
+    }
+
+
+# ============================================================
+# 1.1.4 资金情绪总览
+# ============================================================
+@app.get("/api/sentiment")
+def api_sentiment():
+    try:
+        data = _tencent_provider.get_sentiment_summary()
+        data["updated_at"] = time.strftime("%H:%M:%S")
+        return data
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"拉取资金情绪数据失败: {exc}")
+
+
+# ============================================================
+# 1.1.6 预设买点预警评估
+# ============================================================
+class PresetAlertRule(BaseModel):
+    name: str = Field(default="龙头首阴低吸买点", max_length=40)
+    min_pct_chg: float = Field(default=-5.0, ge=-30.0, le=30.0)
+    max_pct_chg: float = Field(default=3.0, ge=-30.0, le=30.0)
+    max_turnover_rate: float = Field(default=15.0, ge=0.5, le=100.0)
+    min_amplitude_pct: float = Field(default=5.0, ge=0.0, le=40.0)
+    min_sector_pct: float = Field(default=1.5, ge=-10.0, le=20.0)
+    max_float_mcap: float = Field(default=300.0, ge=5.0, le=99999.0)
+
+
+class AlertsEvaluateRequest(BaseModel):
+    rules: list[PresetAlertRule] = Field(default_factory=lambda: [PresetAlertRule()])
+
+
+@app.post("/api/alerts/evaluate")
+def api_alerts_evaluate(req: AlertsEvaluateRequest):
+    try:
+        hot_sectors = _tencent_provider.get_sector_rank("hy2", count=10)
+        top_sector_pct = max((s["pct_chg"] for s in hot_sectors), default=0.0)
+        snapshot = _tencent_provider.get_market_snapshot()
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"拉取预警行情失败: {exc}")
+
+    # Active high-momentum universe (5-day gainers >= 10% or high turnover leaders)
+    leaders = [
+        x for x in snapshot
+        if (x["pct_5d"] >= 10.0 or x["pct_10d"] >= 15.0) and not x["is_st"] and x["close"] > 0
+    ]
+
+    matches: list[dict] = []
+    for rule in req.rules[:8]:
+        sector_ok = top_sector_pct >= rule.min_sector_pct
+        for st in leaders:
+            if not (rule.min_pct_chg <= st["pct_chg"] <= rule.max_pct_chg):
+                continue
+            if st["turnover_rate"] > rule.max_turnover_rate or st["turnover_rate"] <= 0:
+                continue
+            if st["amplitude_pct"] < rule.min_amplitude_pct:
+                continue
+            if st["float_mcap"] > rule.max_float_mcap:
+                continue
+            matches.append(
+                {
+                    "rule_name": rule.name,
+                    "symbol": st["symbol"],
+                    "name": st["name"],
+                    "close": st["close"],
+                    "pct_chg": st["pct_chg"],
+                    "speed": st["speed"],
+                    "amplitude_pct": st["amplitude_pct"],
+                    "turnover_rate": st["turnover_rate"],
+                    "float_mcap": st["float_mcap"],
+                    "pct_5d": st["pct_5d"],
+                    "main_net_inflow_yi": st["main_net_inflow_yi"],
+                    "sector_hot_ok": sector_ok,
+                    "top_sector_pct": top_sector_pct,
+                    "hit_reason": (
+                        f"5日强势(+{st['pct_5d']:.1f}%)回调至 {st['pct_chg']:+.2f}%，"
+                        f"换手 {st['turnover_rate']:.1f}% ≤ {rule.max_turnover_rate}%，"
+                        f"振幅 {st['amplitude_pct']:.1f}% ≥ {rule.min_amplitude_pct}%"
+                    ),
+                }
+            )
+
+    matches.sort(key=lambda x: (-x["pct_5d"], x["turnover_rate"]))
+    return {
+        "updated_at": time.strftime("%H:%M:%S"),
+        "top_sector": hot_sectors[0] if hot_sectors else None,
+        "price_cage_note": "同花顺短线精灵「突破价格笼子」秒级逐笔流暂为占位（待接国内券商/逐笔行情源），当前已启用预设买点定时扫描提醒。",
+        "total": len(matches),
+        "items": matches[:40],
+    }
+

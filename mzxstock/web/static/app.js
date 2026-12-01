@@ -293,6 +293,42 @@ function formatHudBar(b) {
   `;
 }
 
+function renderSingleAnomalyStrip(anom) {
+  const el = $("stock-anomaly-strip");
+  if (!el) return;
+  if (!anom) {
+    el.classList.add("hidden");
+    el.innerHTML = "";
+    return;
+  }
+  const tierCard = (title, tier) => {
+    const cls = tier?.triggered ? "triggered" : tier?.near ? "near" : "";
+    const statusBadge = tier?.triggered
+      ? '<span class="badge badge-strong">已触发</span>'
+      : tier?.near
+      ? '<span class="badge badge-buy">临近异动</span>'
+      : '<span class="badge badge-watch">正常</span>';
+    const gapText =
+      tier?.triggered
+        ? "已达异动线"
+        : tier?.gap_pct !== null && tier?.gap_pct !== undefined
+        ? `距触发差 ${Number(tier.gap_pct).toFixed(1)}%`
+        : "--";
+    return `
+      <div class="anom-tier-card ${cls}">
+        <div class="anom-tier-head"><span>${escHtml(title)}</span>${statusBadge}</div>
+        <div class="anom-tier-metric">${escHtml(tier?.metric_text || "--")}</div>
+        <div class="anom-tier-gap">${escHtml(gapText)}</div>
+      </div>
+    `;
+  };
+  el.innerHTML =
+    tierCard(`1. 龙虎榜异动 (${anom.board_type || "主板"})`, anom.lhb) +
+    tierCard("2. 3日监管异动 (公告)", anom.regulatory) +
+    tierCard("3. 严重异动 (停牌风险)", anom.severe);
+  el.classList.remove("hidden");
+}
+
 async function loadStockDetail(symbol, name = "", sector = "", hotRank = null, sourceOverride = null) {
   state.selectedSymbol = symbol;
   renderScanTable();
@@ -322,6 +358,7 @@ async function loadStockDetail(symbol, name = "", sector = "", hotRank = null, s
     $("detail-meta").innerHTML = `${escHtml(a.sector || "A股")} · 最新 ${a.latest_close.toFixed(2)} (${fmtPct(a.latest_pct_chg)}) · ${badgeForStatus(a.status, a.status_label)}`;
 
     renderProfileStrip(payload.profile, a.name);
+    renderSingleAnomalyStrip(payload.anomaly);
 
     const lastBar = payload.bars?.[payload.bars.length - 1];
     if (lastBar) {
@@ -911,6 +948,7 @@ function renderEquityCurve(points) {
    ============================================================ */
 function initEvents() {
   // Tabs
+  const workspaceEl = document.querySelector(".workspace");
   document.querySelectorAll(".nav-tab").forEach((btn) => {
     btn.addEventListener("click", () => {
       document.querySelectorAll(".nav-tab").forEach((b) => b.classList.remove("active"));
@@ -918,6 +956,10 @@ function initEvents() {
       btn.classList.add("active");
       const tab = btn.dataset.tab;
       $(`panel-${tab}`).classList.add("active");
+      if (workspaceEl) {
+        const showSidebar = tab === "screener" || tab === "backtest";
+        workspaceEl.classList.toggle("no-sidebar", !showSidebar);
+      }
       if (tab === "backtest" && !state.lastBacktest) {
         runBacktest(false);
       } else if (tab === "backtest" && state.lastBacktest) {
@@ -926,8 +968,17 @@ function initEvents() {
         renderKlineChart();
         renderIntradayChart();
       }
+      if (typeof window.onMzxTabSwitch === "function") {
+        window.onMzxTabSwitch(tab);
+      }
     });
   });
+
+  window.openStockInScreener = (sym, name = "") => {
+    if (!/^\d{6}$/.test(String(sym || "").trim())) return;
+    $("tab-screener").click();
+    loadStockDetail(String(sym).trim(), name, "", null, "live");
+  };
 
   // Source switch
   document.querySelectorAll(".src-btn").forEach((btn) => {

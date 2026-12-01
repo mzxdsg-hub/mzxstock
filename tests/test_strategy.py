@@ -89,9 +89,11 @@ def test_security_hardening(monkeypatch):
     # OpenAPI docs disabled by default
     assert client.get("/docs").status_code == 404
 
-    # Invalid symbol rejected with 400
+    # Invalid symbol and invalid board_code rejected with 400
     bad = client.post("/api/stock/abc123", json={"source": "sample"})
     assert bad.status_code == 400
+    bad_board = client.get("/api/sectors/invalid_board/stocks")
+    assert bad_board.status_code == 400
 
     # Security headers present
     r_ok = client.get("/api/health")
@@ -106,3 +108,23 @@ def test_security_hardening(monkeypatch):
     assert client.post("/api/scan", json={"source": "sample"}, auth=("trader", "s3cr3t!")).status_code == 200
     # /api/health remains accessible for health checks
     assert client.get("/api/health").status_code == 200
+
+
+def test_anomaly_and_multi_board():
+    from mzxstock.strategy.anomaly import detect_recent_multi_board, evaluate_stock_anomaly
+
+    provider = SampleDataProvider()
+    df = provider.get_kline("002086")
+    # Slice right at the 4-day consecutive limit-up end (idx 20) -> 3d cumulative > 30% -> regulatory triggered!
+    sub = df.iloc[:21].copy()
+    rep = evaluate_stock_anomaly(sub, None, symbol="002086", name="东方海洋")
+    assert rep.lhb.triggered is True
+    assert rep.regulatory.triggered is True
+    assert rep.is_consecutive_lu is True
+    assert rep.consecutive_lu_days == 4
+
+    # Recent multi-board (5 days, >=3 limit-ups)
+    mb = detect_recent_multi_board(sub, symbol="002086", name="东方海洋", window_days=5, min_boards=3)
+    assert mb is not None
+    assert mb["boards_in_window"] == 4
+    assert mb["is_consecutive"] is True

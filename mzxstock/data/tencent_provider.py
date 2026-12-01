@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
@@ -642,3 +643,481 @@ class TencentProvider:
         if result.get("ticks"):
             self._write_cache(cache_key, result)
         return result
+
+    # ============================================================
+    # PHASE 2 & 3: BENCHMARK INDICES, SECTORS, FULL MARKET & SENTIMENT
+    # ============================================================
+    def get_index_kline(self, index_tx_code: str, days: int = 45) -> pd.DataFrame:
+        """Fetch benchmark index daily OHLCV + amount (万元) via Sohu zs_ + live qt overlay."""
+        tx = index_tx_code.lower()
+        code6 = self._clean_symbol(tx)
+        cache_key = f"idx_{tx}_{days}"
+        cached = self._read_cache(cache_key)
+        if isinstance(cached, list) and cached:
+            return pd.DataFrame(cached)
+
+        end_dt = datetime.now(_CST)
+        start_dt = end_dt - timedelta(days=int(days * 1.9) + 20)
+        rows = []
+        try:
+            url = (
+                f"https://q.stock.sohu.com/hisHq?code=zs_{code6}"
+                f"&start={start_dt.strftime('%Y%m%d')}&end={end_dt.strftime('%Y%m%d')}"
+            )
+            r = self._gentle_get(url, timeout=8)
+            payload = r.json()
+            if isinstance(payload, list) and payload and payload[0].get("status") == 0:
+                for item in reversed(payload[0].get("hq") or []):
+                    if len(item) < 9:
+                        continue
+                    try:
+                        pct = float(str(item[4]).replace("%", ""))
+                    except Exception:
+                        pct = 0.0
+                    try:
+                        amt_wan = float(item[8])
+                    except Exception:
+                        amt_wan = 0.0
+                    rows.append(
+                        {
+                            "date": str(item[0]),
+                            "open": float(item[1]),
+                            "close": float(item[2]),
+                            "low": float(item[5]),
+                            "high": float(item[6]),
+                            "volume": float(item[7]),
+                            "amount_yi": round(amt_wan / 10000.0, 2),
+                            "pct_chg": round(pct, 2),
+                        }
+                    )
+        except Exception:
+            pass
+
+        # Live overlay from qt.gtimg.cn
+        try:
+            r_qt = self._gentle_get(f"https://qt.gtimg.cn/q={tx}", timeout=6)
+            if '="' in r_qt.text:
+                parts = r_qt.text.split('="', 1)[1].split("~")
+                if len(parts) > 37 and parts[3]:
+                    ts_raw = parts[30] if len(parts) > 30 else ""
+                    d_str = f"{ts_raw[:4]}-{ts_raw[4:6]}-{ts_raw[6:8]}" if len(ts_raw) >= 8 else ""
+                    amt_wan = float(parts[37]) if parts[37] else 0.0
+                    live_row = {
+                        "date": d_str,
+                        "open": float(parts[5] or parts[3]),
+                        "close": float(parts[3]),
+                        "low": float(parts[34] or parts[3]),
+                        "high": float(parts[33] or parts[3]),
+                        "volume": float(parts[6] or 0.0),
+                        "amount_yi": round(amt_wan / 10000.0, 2),
+                        "pct_chg": round(float(parts[32] or 0.0), 2),
+                    }
+                    if d_str:
+                        if rows and rows[-1]["date"] == d_str:
+                            rows[-1] = live_row
+                        elif not rows or d_str > rows[-1]["date"]:
+                            rows.append(live_row)
+        except Exception:
+            pass
+
+        if not rows:
+            return pd.DataFrame()
+        df = pd.DataFrame(rows).tail(days).reset_index(drop=True)
+        self._write_cache(cache_key, df.to_dict(orient="records"))
+        return df
+
+    @staticmethod
+    def _parse_float(val, default: float = 0.0) -> float:
+        try:
+            if val is None or val == "" or val == "-":
+                return default
+            return float(val)
+        except Exception:
+            return default
+
+    def get_sector_rank(self, board_type: str = "hy2", count: int = 28) -> list[dict]:
+        """Fetch top-N hot industries (hy2) or concepts (gn) sorted by real-time pct_chg."""
+        btype = "gn" if board_type == "gn" else "hy2"
+        cache_key = f"sector_rank_{btype}_{count}"
+        cached = self._read_cache(cache_key, intraday=True)
+        if isinstance(cached, list) and cached:
+            return cached
+
+        url = (
+            "https://proxy.finance.qq.com/cgi/cgi-bin/rank/pt/getRank"
+            f"?board_type={btype}&sort_type=priceRatio&direct=down&offset=0&count={count}"
+        )
+        r = self._gentle_get(url, timeout=8)
+        payload = r.json()
+        if payload.get("code") != 0:
+            raise RuntimeError(f"Tencent sector rank error: {payload.get('msg')}")
+
+        items = []
+        for idx, row in enumerate(payload.get("data", {}).get("rank_list") or []):
+            lzg = row.get("lzg") or {}
+            zgb = str(row.get("zgb") or "--")
+            zdf = round(self._parse_float(row.get("zdf")), 2)
+            zdf_d5 = round(self._parse_float(row.get("zdf_d5")), 2)
+            zdf_d20 = round(self._parse_float(row.get("zdf_d20")), 2)
+            zljlr_yi = round(self._parse_float(row.get("zljlr")) / 10000.0, 2)
+            items.append(
+                {
+                    "rank": idx + 1,
+                    "code": str(row.get("code") or ""),
+                    "name": str(row.get("name") or ""),
+                    "pct_chg": zdf,
+                    "speed": round(self._parse_float(row.get("speed")), 2),
+                    "pct_3d": None,  # 腾讯板块榜单暂不直出3日/昨日，前端展示占位或衍生
+                    "pct_5d": zdf_d5,
+                    "pct_yest": None,
+                    "up_ratio": zgb,  # 上涨家数/总家数
+                    "turnover_rate": round(self._parse_float(row.get("hsl")), 2),
+                    "main_net_inflow_yi": zljlr_yi,
+                    "leader_name": str(lzg.get("name") or ""),
+                    "leader_code": self._clean_symbol(lzg.get("code") or "") if lzg.get("code") else "",
+                    "leader_pct": round(self._parse_float(lzg.get("zdf")), 2),
+                }
+            )
+        self._write_cache(cache_key, items)
+        return items
+
+    def _normalize_rank_stock(self, row: dict) -> dict:
+        tx_code = str(row.get("code") or "")
+        code = self._clean_symbol(tx_code)
+        name = str(row.get("name") or "").strip()
+        zdf = round(self._parse_float(row.get("zdf")), 2)
+        zllr = self._parse_float(row.get("zllr"))
+        zllc = self._parse_float(row.get("zllc"))
+        zljlr = self._parse_float(row.get("zljlr"))
+        zllr_d5 = self._parse_float(row.get("zllr_d5"))
+        zllc_d5 = self._parse_float(row.get("zllc_d5"))
+        zljlr_5d = round((zllr_d5 - zllc_d5) / 10000.0, 2)
+
+        # Limit-up / limit-down heuristic by board
+        is_st = "ST" in name.upper()
+        if is_st:
+            lu_t, ld_t = 4.8, -4.8
+        elif code.startswith(("300", "301", "688", "689")):
+            lu_t, ld_t = 19.7, -19.7
+        elif code.startswith(("8", "4", "92")):
+            lu_t, ld_t = 29.7, -29.7
+        else:
+            lu_t, ld_t = 9.8, -9.8
+
+        return {
+            "symbol": code,
+            "tx_code": tx_code,
+            "name": name,
+            "close": round(self._parse_float(row.get("zxj")), 2),
+            "pct_chg": zdf,
+            "speed": round(self._parse_float(row.get("speed")), 2),
+            "amplitude_pct": round(self._parse_float(row.get("zf")), 2),
+            "turnover_rate": round(self._parse_float(row.get("hsl")), 2),
+            "float_mcap": round(self._parse_float(row.get("ltsz")), 2),
+            "total_mcap": round(self._parse_float(row.get("zsz")), 2),
+            "turnover_wan": round(self._parse_float(row.get("turnover")), 1),
+            "pct_5d": round(self._parse_float(row.get("zdf_d5")), 2),
+            "pct_10d": round(self._parse_float(row.get("zdf_d10")), 2),
+            "pct_20d": round(self._parse_float(row.get("zdf_d20")), 2),
+            "main_net_inflow_yi": round(zljlr / 10000.0, 2),
+            "main_inflow_yi": round(zllr / 10000.0, 2),
+            "main_outflow_yi": round(zllc / 10000.0, 2),
+            "main_net_inflow_5d_yi": zljlr_5d,
+            "is_limit_up": zdf >= lu_t,
+            "is_limit_down": zdf <= ld_t,
+            "is_st": is_st,
+        }
+
+    def get_sector_constituents(self, board_code: str, count: int = 50) -> list[dict]:
+        """Fetch constituent stocks of a Tencent sector/concept board."""
+        cache_key = f"sector_stocks_{board_code}_{count}"
+        cached = self._read_cache(cache_key, intraday=True)
+        if isinstance(cached, list) and cached:
+            return cached
+
+        url = (
+            "https://proxy.finance.qq.com/cgi/cgi-bin/rank/hs/getBoardRankList"
+            f"?_appver=11.17.0&board_code={board_code}&sort_type=priceRatio"
+            f"&direct=down&offset=0&count={min(200, count)}"
+        )
+        r = self._gentle_get(url, timeout=8)
+        payload = r.json()
+        if payload.get("code") != 0:
+            raise RuntimeError(f"Tencent sector constituents error: {payload.get('msg')}")
+
+        items = [self._normalize_rank_stock(x) for x in (payload.get("data", {}).get("rank_list") or [])]
+        self._write_cache(cache_key, items)
+        return items
+
+    def get_market_snapshot(self) -> list[dict]:
+        """
+        Gently fetch full A-share market snapshot (~5500 stocks in count=200 pages, 3 workers).
+        Cached 10 minutes during trading hours and 60 minutes after market close.
+        """
+        cache_key = "market_snapshot_all"
+        p = self._cache_path(cache_key)
+        ttl = timedelta(minutes=10) if self._is_market_hours() else timedelta(minutes=60)
+        if p.exists():
+            mtime = datetime.fromtimestamp(p.stat().st_mtime)
+            if datetime.now() - mtime <= ttl:
+                try:
+                    data = json.loads(p.read_text(encoding="utf-8"))
+                    if isinstance(data, list) and len(data) > 1000:
+                        return data
+                except Exception:
+                    pass
+
+        first_url = (
+            "https://proxy.finance.qq.com/cgi/cgi-bin/rank/hs/getBoardRankList"
+            "?_appver=11.17.0&board_code=aStock&sort_type=priceRatio&direct=down&offset=0&count=200"
+        )
+        r0 = self._gentle_get(first_url, timeout=8).json()
+        if r0.get("code") != 0:
+            raise RuntimeError(f"Tencent market snapshot error: {r0.get('msg')}")
+
+        total = int(r0.get("data", {}).get("total") or 0)
+        all_rows = list(r0.get("data", {}).get("rank_list") or [])
+        offsets = list(range(200, min(total, 6000), 200))
+
+        def _fetch_page(off: int) -> list[dict]:
+            url = (
+                "https://proxy.finance.qq.com/cgi/cgi-bin/rank/hs/getBoardRankList"
+                f"?_appver=11.17.0&board_code=aStock&sort_type=priceRatio&direct=down&offset={off}&count=200"
+            )
+            rp = self._gentle_get(url, timeout=8).json()
+            return list(rp.get("data", {}).get("rank_list") or []) if rp.get("code") == 0 else []
+
+        with ThreadPoolExecutor(max_workers=3) as ex:
+            futs = [ex.submit(_fetch_page, off) for off in offsets]
+            for fut in as_completed(futs):
+                try:
+                    all_rows.extend(fut.result())
+                except Exception:
+                    continue
+
+        seen: set[str] = set()
+        normalized: list[dict] = []
+        for row in all_rows:
+            item = self._normalize_rank_stock(row)
+            if item["symbol"] and item["symbol"] not in seen and item["close"] > 0:
+                seen.add(item["symbol"])
+                normalized.append(item)
+
+        if len(normalized) > 500:
+            self._write_cache(cache_key, normalized)
+        return normalized
+
+    def get_sentiment_summary(self) -> dict:
+        """Compute full-market sentiment (1.1.4): breadth, turnover, limit stats, cap tiers, capital flow, 3d history."""
+        snapshot = self.get_market_snapshot()
+        sh_df = self.get_index_kline("sh000001", days=10)
+        sz_df = self.get_index_kline("sz399001", days=10)
+
+        # 1. Breadth & Limit counts
+        up_cnt = sum(1 for x in snapshot if x["pct_chg"] > 0)
+        down_cnt = sum(1 for x in snapshot if x["pct_chg"] < 0)
+        flat_cnt = len(snapshot) - up_cnt - down_cnt
+        total_cnt = max(1, len(snapshot))
+
+        lu_stocks = [x for x in snapshot if x["is_limit_up"]]
+        ld_stocks = [x for x in snapshot if x["is_limit_down"]]
+        lu_cnt = len(lu_stocks)
+        ld_cnt = len(ld_stocks)
+        lu_ratio_pct = round(lu_cnt / total_cnt * 100.0, 3)
+
+        # Yesterday's limit-up today average premium (approximate via strong 5d/10d active leaders or cached prev LU list)
+        prev_lu_avg_pct: Optional[float] = None
+        hist_path = self.cache_dir / "sentiment_history.json"
+        history: dict[str, dict] = {}
+        if hist_path.exists():
+            try:
+                history = json.loads(hist_path.read_text(encoding="utf-8"))
+            except Exception:
+                history = {}
+
+        trade_date = str(sh_df.iloc[-1]["date"]) if not sh_df.empty else datetime.now(_CST).strftime("%Y-%m-%d")
+        snap_by_sym = {x["symbol"]: x for x in snapshot}
+        prev_dates = sorted([d for d in history.keys() if d < trade_date])
+        if prev_dates:
+            prev_lu_syms = history[prev_dates[-1]].get("lu_symbols") or []
+            matched = [snap_by_sym[s]["pct_chg"] for s in prev_lu_syms if s in snap_by_sym]
+            if matched:
+                prev_lu_avg_pct = round(sum(matched) / len(matched), 2)
+
+        # Fallback estimate if first day running: inspect top 15 high 5-day gainers that were limit-up yesterday
+        if prev_lu_avg_pct is None:
+            candidates = sorted(snapshot, key=lambda x: x["pct_5d"], reverse=True)[:15]
+            prev_lu_rets: list[float] = []
+            for cand in candidates:
+                try:
+                    kdf = self.get_kline(cand["symbol"], days=6)
+                    if len(kdf) >= 2:
+                        yest_pct = float(kdf.iloc[-2]["pct_chg"])
+                        if yest_pct >= 9.8:
+                            prev_lu_rets.append(cand["pct_chg"])
+                except Exception:
+                    continue
+            if prev_lu_rets:
+                prev_lu_avg_pct = round(sum(prev_lu_rets) / len(prev_lu_rets), 2)
+
+        # 2. Two-market turnover (SH + SZ) & 3d/5d trend
+        daily_5d = []
+        if not sh_df.empty and not sz_df.empty:
+            sz_map = {str(r["date"]): float(r["amount_yi"]) for _, r in sz_df.iterrows()}
+            for _, r in sh_df.tail(6).iterrows():
+                d = str(r["date"])
+                sh_amt = float(r["amount_yi"])
+                sz_amt = sz_map.get(d, 0.0)
+                daily_5d.append(
+                    {
+                        "date": d,
+                        "turnover_yi": round(sh_amt + sz_amt, 1),
+                        "sh_pct": round(float(r["pct_chg"]), 2),
+                    }
+                )
+
+        today_amt = daily_5d[-1]["turnover_yi"] if daily_5d else 0.0
+        prev_amt = daily_5d[-2]["turnover_yi"] if len(daily_5d) >= 2 else today_amt
+        diff_amt = round(today_amt - prev_amt, 1)
+        last3 = daily_5d[-3:] if len(daily_5d) >= 3 else daily_5d
+        last5 = daily_5d[-5:] if len(daily_5d) >= 5 else daily_5d
+        avg_3d_amt = round(sum(x["turnover_yi"] for x in last3) / max(1, len(last3)), 1)
+        avg_5d_amt = round(sum(x["turnover_yi"] for x in last5) / max(1, len(last5)), 1)
+        up_days_3d = sum(1 for x in last3 if x["sh_pct"] > 0)
+        up_days_5d = sum(1 for x in last5 if x["sh_pct"] > 0)
+        sh_pct_today = daily_5d[-1]["sh_pct"] if daily_5d else 0.0
+
+        # 3. Market-cap tier comparison (float_mcap: 0-50, 50-300, 300+)
+        small = [x["pct_chg"] for x in snapshot if 0 < x["float_mcap"] < 50]
+        mid = [x["pct_chg"] for x in snapshot if 50 <= x["float_mcap"] < 300]
+        large = [x["pct_chg"] for x in snapshot if x["float_mcap"] >= 300]
+        cap_compare = {
+            "large_avg_pct": round(sum(large) / max(1, len(large)), 2),
+            "large_count": len(large),
+            "mid_avg_pct": round(sum(mid) / max(1, len(mid)), 2),
+            "mid_count": len(mid),
+            "small_avg_pct": round(sum(small) / max(1, len(small)), 2),
+            "small_count": len(small),
+            "sh_pct": sh_pct_today,
+        }
+
+        # 4. Capital flow Top 20 (single-day zljlr & 5-day zljlr_5d)
+        non_zero_flow = [x for x in snapshot if x["main_net_inflow_yi"] != 0.0]
+        inflow_top20 = sorted(non_zero_flow, key=lambda x: x["main_net_inflow_yi"], reverse=True)[:20]
+        outflow_top20 = sorted(non_zero_flow, key=lambda x: x["main_net_inflow_yi"])[:20]
+
+        non_zero_5d = [x for x in snapshot if x["main_net_inflow_5d_yi"] != 0.0]
+        inflow_5d_top20 = sorted(non_zero_5d, key=lambda x: x["main_net_inflow_5d_yi"], reverse=True)[:20]
+        outflow_5d_top20 = sorted(non_zero_5d, key=lambda x: x["main_net_inflow_5d_yi"])[:20]
+
+        # 5. Persist daily snapshot into sentiment_history.json for 3-day comparison
+        history[trade_date] = {
+            "date": trade_date,
+            "up_count": up_cnt,
+            "down_count": down_cnt,
+            "flat_count": flat_cnt,
+            "turnover_yi": today_amt,
+            "diff_turnover_yi": diff_amt,
+            "limit_up_count": lu_cnt,
+            "limit_down_count": ld_cnt,
+            "limit_up_ratio_pct": lu_ratio_pct,
+            "prev_lu_avg_pct": prev_lu_avg_pct,
+            "large_avg_pct": cap_compare["large_avg_pct"],
+            "mid_avg_pct": cap_compare["mid_avg_pct"],
+            "small_avg_pct": cap_compare["small_avg_pct"],
+            "sh_pct": sh_pct_today,
+            "lu_symbols": [x["symbol"] for x in lu_stocks[:120]],
+        }
+        # Keep only last 15 trading days
+        for old_k in sorted(history.keys())[:-15]:
+            history.pop(old_k, None)
+        try:
+            hist_path.write_text(json.dumps(history, ensure_ascii=False), encoding="utf-8")
+        except Exception:
+            pass
+
+        # Build 3-day comparison list (combine persisted full history + index turnover fallback for prior days)
+        history_3d = []
+        for d_item in reversed(last3):
+            d = d_item["date"]
+            if d in history:
+                rec = dict(history[d])
+                rec.pop("lu_symbols", None)
+                history_3d.append(rec)
+            else:
+                history_3d.append(
+                    {
+                        "date": d,
+                        "turnover_yi": d_item["turnover_yi"],
+                        "sh_pct": d_item["sh_pct"],
+                        "up_count": None,
+                        "down_count": None,
+                        "limit_up_count": None,
+                        "limit_down_count": None,
+                        "limit_up_ratio_pct": None,
+                        "prev_lu_avg_pct": None,
+                        "large_avg_pct": None,
+                        "mid_avg_pct": None,
+                        "small_avg_pct": None,
+                    }
+                )
+
+        # Simple composite mood score (1.1.4.0 此时情绪 - 初版指标)
+        up_ratio = up_cnt / total_cnt
+        mood_score = round(
+            min(
+                100.0,
+                max(
+                    0.0,
+                    up_ratio * 60.0
+                    + min(25.0, lu_cnt / 4.0)
+                    + (15.0 if diff_amt > 0 else max(0.0, 10.0 + diff_amt / 500.0))
+                    - min(20.0, ld_cnt * 0.8),
+                ),
+            ),
+            1,
+        )
+        if mood_score >= 70:
+            mood_label = "亢奋 / 主升赚钱效应"
+        elif mood_score >= 52:
+            mood_label = "偏暖 / 结构性轮动"
+        elif mood_score >= 35:
+            mood_label = "分歧 / 弱震荡"
+        else:
+            mood_label = "冰点 / 谨慎防守"
+
+        return {
+            "date": trade_date,
+            "mood": {"score": mood_score, "label": mood_label},
+            "breadth": {
+                "up_count": up_cnt,
+                "down_count": down_cnt,
+                "flat_count": flat_cnt,
+                "total_count": total_cnt,
+            },
+            "turnover": {
+                "today_yi": today_amt,
+                "prev_yi": prev_amt,
+                "diff_yi": diff_amt,
+                "avg_3d_yi": avg_3d_amt,
+                "avg_5d_yi": avg_5d_amt,
+                "up_days_3d": up_days_3d,
+                "up_days_5d": up_days_5d,
+                "daily_5d": daily_5d[-5:],
+            },
+            "limit_stats": {
+                "limit_up_count": lu_cnt,
+                "limit_down_count": ld_cnt,
+                "limit_up_ratio_pct": lu_ratio_pct,
+                "prev_lu_avg_pct": prev_lu_avg_pct,
+            },
+            "cap_compare": cap_compare,
+            "capital_flow": {
+                "inflow_top20": inflow_top20,
+                "outflow_top20": outflow_top20,
+                "inflow_5d_top20": inflow_5d_top20,
+                "outflow_5d_top20": outflow_5d_top20,
+            },
+            "history_3d": history_3d,
+        }
+
