@@ -66,6 +66,12 @@ class StrategyParams(BaseModel):
         default=True,
         description="要求B点盘中最低价跌破昨收(0%轴下方)",
     )
+    buy_signal_valid_days: int = Field(
+        default=1,
+        ge=1,
+        le=30,
+        description="B点有效天数(1=仅最新交易日当日触发有效，超过则归为历史B点仅供复盘)",
+    )
 
     # 过滤明牌一字连板（如新华传媒类纯新闻一字板无法换手）
     exclude_pure_one_word_boards: bool = Field(

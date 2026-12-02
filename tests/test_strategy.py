@@ -10,16 +10,26 @@ from mzxstock.web.app import app
 
 
 def test_dongfang_haiyang_classic_first_yin():
-    """东方海洋 (002086) should trigger BUY_SIGNAL on Day 6 after 4 consecutive limit-ups."""
+    """东方海洋 (002086) should trigger BUY_SIGNAL on exact Day 6, and EXPIRED_BUY 4 days later."""
     provider = SampleDataProvider()
     df = provider.get_kline("002086")
-    res, _ = analyze_stock(df, symbol="002086", name="东方海洋", params=StrategyParams(), hot_rank=2)
-    assert res.status == "BUY_SIGNAL"
-    assert res.signal is not None
-    assert 1.5 <= res.signal.origin_vol_ratio <= 3.0
-    assert res.signal.consecutive_limit_ups == 4
-    assert res.signal.buy_day_num == 6
-    assert res.signal.suggested_position == "1/2仓"
+
+    # On the exact B-point trading day (idx 21 -> slice [:22]): fresh BUY_SIGNAL
+    res_today, _ = analyze_stock(df.iloc[:22], symbol="002086", name="东方海洋", params=StrategyParams(), hot_rank=2)
+    assert res_today.status == "BUY_SIGNAL"
+    assert res_today.signal is not None
+    assert res_today.signal.days_since_buy == 0
+    assert 1.5 <= res_today.signal.origin_vol_ratio <= 3.0
+    assert res_today.signal.consecutive_limit_ups == 4
+    assert res_today.signal.buy_day_num == 6
+    assert res_today.signal.suggested_position == "1/2仓"
+
+    # 4 trading days after B-point (full slice): marked EXPIRED_BUY under default valid_days=1
+    res_stale, _ = analyze_stock(df, symbol="002086", name="东方海洋", params=StrategyParams(), hot_rank=2)
+    assert res_stale.status == "EXPIRED_BUY"
+    assert res_stale.signal is not None
+    assert res_stale.signal.days_since_buy == 4
+    assert res_stale.signal.suggested_position == "已过买点"
 
 
 def test_xinhua_chuanmei_one_word_filtered():
@@ -65,12 +75,12 @@ def test_fastapi_endpoints():
     assert r_scan.status_code == 200
     scan_data = r_scan.json()
     assert scan_data["total"] == 12
-    assert scan_data["counts"]["BUY_SIGNAL"] >= 5
+    assert (scan_data["counts"]["BUY_SIGNAL"] + scan_data["counts"]["EXPIRED_BUY"]) >= 5
 
     r_detail = client.post("/api/stock/002086", json={"source": "sample"})
     assert r_detail.status_code == 200
     detail = r_detail.json()
-    assert detail["analysis"]["status"] == "BUY_SIGNAL"
+    assert detail["analysis"]["status"] == "EXPIRED_BUY"
     assert detail["profile"]["region"] == "山东"
     assert detail["profile"]["float_mcap"] > 0
     assert len(detail["bars"]) > 20

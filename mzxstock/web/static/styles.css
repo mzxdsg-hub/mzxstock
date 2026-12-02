@@ -564,6 +564,7 @@ input[type="range"] {
 .badge-buy { background: var(--amber-soft); color: #fbbf24; }
 .badge-strong { background: var(--up-soft); color: #f87171; }
 .badge-cand { background: var(--sky-soft); color: #38bdf8; }
+.badge-expired { background: rgba(245, 158, 11, 0.08); color: #a8a29e; border: 1px dashed rgba(245, 158, 11, 0.35); }
 .badge-filtered { background: rgba(100, 116, 139, 0.18); color: #94a3b8; }
 .badge-watch { background: rgba(100, 116, 139, 0.12); color: #64748b; }
 

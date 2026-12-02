@@ -11,9 +11,10 @@ from mzxstock.strategy.indicators import enrich_kline_df
 
 
 StatusType = Literal[
-    "BUY_SIGNAL",       # B点触发（龙头首阴买点出现）
+    "BUY_SIGNAL",       # 今日/有效期内 B点触发（龙头首阴实时买点）
     "STRONG_CANDIDATE", # 强备选（3连板及以上，等待第4-7日首阴B点）
     "CANDIDATE",        # 购买备选（2连板，等待第4-7日首阴B点）
+    "EXPIRED_BUY",      # 历史B点（已过有效买点期，仅供复盘参考）
     "FILTERED",         # 被风控条件排除（如超3倍爆量、明牌一字板等）
     "WATCH",            # 仅出现起点或暂无连板
 ]
@@ -37,6 +38,7 @@ class PatternSignal(BaseModel):
     buy_idx: Optional[int] = None
     buy_date: Optional[str] = None
     buy_day_num: Optional[int] = None  # 相对启动首日的第几天 (4..7)
+    days_since_buy: Optional[int] = None  # 距离最新交易日已过去几个交易日 (0=今日触发)
     buy_close: Optional[float] = None
     buy_pct_chg: Optional[float] = None
     buy_amplitude_pct: Optional[float] = None
@@ -45,7 +47,7 @@ class PatternSignal(BaseModel):
 
     score: float = 0.0
     risk_level: Literal["低", "中低", "中", "高"] = "中"
-    suggested_position: Literal["1/2仓", "1/3仓", "观望"] = "观望"
+    suggested_position: Literal["1/2仓", "1/3仓", "观望", "已过买点"] = "观望"
     reasons: list[str] = Field(default_factory=list)
 
 
@@ -284,14 +286,28 @@ def _evaluate_window(
         )
 
         buy_date = str(df["date"].iloc[buy_idx])
+        days_since_buy = window_end - buy_idx
+        is_fresh = days_since_buy < params.buy_signal_valid_days
+
         reasons.append(
             f"B点触发（第{buy_day_num}日 {buy_date}）：首阴断板，涨跌幅 {pct:+.2f}%，日内振幅 {amp:.2f}%，最低下探 {low_pct:+.2f}%"
         )
         if is_ditian:
             reasons.append("盘中水下深踩后承接强（准地天/强分歧转一致特征）")
-        reasons.append(
-            f"买点位于第{buy_day_num}日（越靠后风险越小），综合评分 {score}，建议 {suggested_pos}"
-        )
+
+        if is_fresh:
+            day_tag = "今日(最新交易日)实时触发" if days_since_buy == 0 else f"近 {days_since_buy + 1} 个交易日内有效触发"
+            reasons.append(
+                f"{day_tag}：买点位于第{buy_day_num}日（越靠后风险越小），综合评分 {score}，建议 {suggested_pos}"
+            )
+            final_status: StatusType = "BUY_SIGNAL"
+            final_pos: Literal["1/2仓", "1/3仓", "观望", "已过买点"] = suggested_pos
+        else:
+            reasons.append(
+                f"该B点触发于 {days_since_buy} 个交易日前（{buy_date}），已超过 {params.buy_signal_valid_days} 日有效买点期，仅供复盘参考"
+            )
+            final_status = "EXPIRED_BUY"
+            final_pos = "已过买点"
 
         sig = PatternSignal(
             origin_idx=origin_idx,
@@ -307,6 +323,7 @@ def _evaluate_window(
             buy_idx=buy_idx,
             buy_date=buy_date,
             buy_day_num=buy_day_num,
+            days_since_buy=days_since_buy,
             buy_close=round(close_px, 2),
             buy_pct_chg=round(pct, 2),
             buy_amplitude_pct=round(amp, 2),
@@ -314,10 +331,10 @@ def _evaluate_window(
             is_ditian_like=is_ditian,
             score=score,
             risk_level=risk_level,
-            suggested_position=suggested_pos,
+            suggested_position=final_pos,
             reasons=reasons,
         )
-        return ("BUY_SIGNAL", sig, None)
+        return (final_status, sig, None)
 
     # No B-point yet, still in candidate pool
     status: StatusType = (
@@ -349,9 +366,10 @@ def _evaluate_window(
 
 
 STATUS_LABELS: dict[StatusType, str] = {
-    "BUY_SIGNAL": "B点触发",
+    "BUY_SIGNAL": "今日B点",
     "STRONG_CANDIDATE": "强龙备选(3板+)",
     "CANDIDATE": "连板备选(2板)",
+    "EXPIRED_BUY": "历史B点(已过)",
     "FILTERED": "风控过滤",
     "WATCH": "观察中",
 }
@@ -400,6 +418,12 @@ def analyze_stock(
         else (filter_reason or "暂未形成龙头首阴结构")
     )
 
+    status_label = STATUS_LABELS[status]
+    if status == "BUY_SIGNAL" and signal and signal.days_since_buy and signal.days_since_buy > 0:
+        status_label = f"近{signal.days_since_buy + 1}日B点"
+    elif status == "EXPIRED_BUY" and signal and signal.days_since_buy is not None:
+        status_label = f"历史B点({signal.days_since_buy}天前)"
+
     result = StockAnalysisResult(
         symbol=symbol,
         name=name,
@@ -409,7 +433,7 @@ def analyze_stock(
         latest_close=round(float(latest["close"]), 2),
         latest_pct_chg=round(float(latest["pct_chg"]), 2),
         status=status,
-        status_label=STATUS_LABELS[status],
+        status_label=status_label,
         signal=signal,
         filter_reason=filter_reason,
         summary=summary,

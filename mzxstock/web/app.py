@@ -186,6 +186,7 @@ def api_scan(req: ScanRequest):
         "BUY_SIGNAL": 0,
         "STRONG_CANDIDATE": 0,
         "CANDIDATE": 0,
+        "EXPIRED_BUY": 0,
         "FILTERED": 0,
         "WATCH": 0,
     }
@@ -201,7 +202,14 @@ def api_scan(req: ScanRequest):
         counts[res.status] = counts.get(res.status, 0) + 1
         items.append(res.model_dump())
 
-    order = {"BUY_SIGNAL": 0, "STRONG_CANDIDATE": 1, "CANDIDATE": 2, "WATCH": 3, "FILTERED": 4}
+    order = {
+        "BUY_SIGNAL": 0,
+        "STRONG_CANDIDATE": 1,
+        "CANDIDATE": 2,
+        "EXPIRED_BUY": 3,
+        "WATCH": 4,
+        "FILTERED": 5,
+    }
     items.sort(
         key=lambda x: (
             order.get(x["status"], 9),

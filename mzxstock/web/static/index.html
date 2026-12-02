@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>mzxstock · A股龙头首阴量化选股与回测终端</title>
   <meta name="description" content="跟随资金与情绪的A股龙头首阴量化选股扫描器、K线/分时形态标注与历史回测调优看板" />
-  <link rel="stylesheet" href="/static/styles.css?v=5" />
+  <link rel="stylesheet" href="/static/styles.css?v=6" />
 </head>
 <body>
   <header class="topbar">
@@ -130,6 +130,14 @@
           <input type="range" id="p-min_amplitude_pct" min="2.0" max="20.0" step="0.5" value="7.0" />
         </div>
 
+        <div class="param-item">
+          <div class="param-row">
+            <span>B点有效天数(1=仅今日)</span>
+            <span class="num-unit"><input type="number" class="param-num" id="num-buy_signal_valid_days" min="1" max="15" step="1" value="1" />天</span>
+          </div>
+          <input type="range" id="p-buy_signal_valid_days" min="1" max="15" step="1" value="1" />
+        </div>
+
         <label class="toggle-item">
           <input type="checkbox" id="p-require_below_zero_close" />
           <span>严格要求B点0轴下方收盘</span>
@@ -158,7 +166,7 @@
       <section class="tab-panel active" id="panel-screener">
         <div class="kpi-strip">
           <div class="kpi-card kpi-buy">
-            <span class="kpi-label">B点触发 (龙头首阴)</span>
+            <span class="kpi-label">今日/有效B点 (实时买点)</span>
             <strong class="kpi-value" id="kpi-buy">0</strong>
           </div>
           <div class="kpi-card kpi-strong">
@@ -182,8 +190,9 @@
               <h3>人气龙虎扫描池</h3>
               <div class="filter-pills" id="status-filter-pills">
                 <button class="pill active" data-filter="ALL">全部</button>
-                <button class="pill" data-filter="BUY_SIGNAL">仅看B点</button>
+                <button class="pill" data-filter="BUY_SIGNAL">今日B点</button>
                 <button class="pill" data-filter="CANDIDATE_ALL">备选池</button>
+                <button class="pill" data-filter="EXPIRED_BUY">历史B点</button>
                 <button class="pill" data-filter="FILTERED">已过滤</button>
               </div>
             </div>
@@ -820,7 +829,7 @@
     </main>
   </div>
 
-  <script src="/static/app.js?v=5"></script>
-  <script src="/static/modules.js?v=5"></script>
+  <script src="/static/app.js?v=6"></script>
+  <script src="/static/modules.js?v=6"></script>
 </body>
 </html>

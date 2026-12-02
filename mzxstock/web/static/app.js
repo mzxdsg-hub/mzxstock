@@ -16,6 +16,7 @@ const DEFAULT_PARAMS = {
   require_below_zero_close: false,
   max_buy_day_pct_chg: 3.0,
   require_intraday_below_zero: true,
+  buy_signal_valid_days: 1,
   exclude_pure_one_word_boards: true,
 };
 
@@ -51,6 +52,7 @@ const PARAM_SPECS = {
   buy_window_start: { min: 2, max: 8, isInt: true },
   buy_window_end: { min: 4, max: 12, isInt: true },
   min_amplitude_pct: { min: 2.0, max: 20.0, isInt: false, decimals: 1 },
+  buy_signal_valid_days: { min: 1, max: 15, isInt: true },
 };
 
 function clampParam(key, rawVal) {
@@ -93,6 +95,7 @@ function readStrategyParams() {
     buy_window_start: bStart,
     buy_window_end: bEnd,
     min_amplitude_pct: clampParam("min_amplitude_pct", $("num-min_amplitude_pct")?.value ?? $("p-min_amplitude_pct").value),
+    buy_signal_valid_days: clampParam("buy_signal_valid_days", $("num-buy_signal_valid_days")?.value ?? $("p-buy_signal_valid_days")?.value ?? 1),
     require_below_zero_close: $("p-require_below_zero_close").checked,
     exclude_pure_one_word_boards: $("p-exclude_pure_one_word_boards").checked,
   };
@@ -136,6 +139,7 @@ function badgeForStatus(status, label) {
     BUY_SIGNAL: "badge-buy",
     STRONG_CANDIDATE: "badge-strong",
     CANDIDATE: "badge-cand",
+    EXPIRED_BUY: "badge-expired",
     FILTERED: "badge-filtered",
     WATCH: "badge-watch",
   };

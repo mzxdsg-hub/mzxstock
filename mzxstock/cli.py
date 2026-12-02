@@ -52,7 +52,7 @@ def cmd_scan(args: argparse.Namespace) -> None:
         res, _ = analyze_stock(df, symbol=symbol, name=name, params=params, sector=sector, hot_rank=hot_rank)
         results.append(res)
 
-    order = {"BUY_SIGNAL": 0, "STRONG_CANDIDATE": 1, "CANDIDATE": 2, "WATCH": 3, "FILTERED": 4}
+    order = {"BUY_SIGNAL": 0, "STRONG_CANDIDATE": 1, "CANDIDATE": 2, "EXPIRED_BUY": 3, "WATCH": 4, "FILTERED": 5}
     results.sort(key=lambda r: (order.get(r.status, 9), -(r.signal.score if r.signal else 0)))
 
     print(f"\n=== mzxstock 龙头首阴扫描结果 (数据源: {args.source}, 标的数: {len(results)}) ===")
