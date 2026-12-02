@@ -50,11 +50,11 @@ class StrategyParams(BaseModel):
         default=7, ge=4, le=12, description="B点买点最晚出现日(相对启动首日, 1-indexed)"
     )
     min_amplitude_pct: float = Field(
-        default=7.0, ge=2.0, le=20.0, description="B点日内最低振幅(%)"
+        default=4.0, ge=1.0, le=20.0, description="B点日内最低振幅(%)"
     )
     require_below_zero_close: bool = Field(
         default=False,
-        description="是否严格要求B点收盘在0轴下方(False时允许盘中深踩0轴下方即可)",
+        description="是否严格要求B点收盘在0轴下方(False时允许非涨停回调即可)",
     )
     max_buy_day_pct_chg: float = Field(
         default=3.0,
@@ -63,8 +63,8 @@ class StrategyParams(BaseModel):
         description="B点当日最高允许收盘涨幅(%)，避免已大幅反包追高",
     )
     require_intraday_below_zero: bool = Field(
-        default=True,
-        description="要求B点盘中最低价跌破昨收(0%轴下方)",
+        default=False,
+        description="是否强制要求B点盘中最低价跌破昨收(0%轴下方，默认非必要条件)",
     )
     buy_signal_valid_days: int = Field(
         default=1,

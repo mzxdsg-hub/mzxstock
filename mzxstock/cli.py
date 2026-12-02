@@ -128,7 +128,7 @@ def main() -> None:
         p.add_argument("--max-vol", type=float, default=3.0, help="起点最高量比")
         p.add_argument("--buy-start", type=int, default=4, help="B点最早日")
         p.add_argument("--buy-end", type=int, default=7, help="B点最晚日")
-        p.add_argument("--min-amp", type=float, default=7.0, help="B点最低振幅(%)")
+        p.add_argument("--min-amp", type=float, default=4.0, help="B点最低振幅(%)")
         if name == "backtest":
             p.add_argument("--hold-days", type=int, default=4, help="持有交易日数")
             p.add_argument("--take-profit", type=float, default=20.0, help="止盈(%)")

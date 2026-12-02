@@ -150,3 +150,76 @@ def test_multi_wave_second_b_point_not_blocked():
     assert res.signal.days_since_buy == 0
     assert res.signal.buy_idx == len(df) - 1
     assert res.signal.origin_idx >= 28  # Wave 2 origin, NOT stuck on Wave 1 origin (idx 10)
+
+
+def test_strict_limit_up_excludes_bombed_board():
+    """Limit-up detection must require close == high so bombed boards (炸板回落) are excluded."""
+    import pandas as pd
+    from mzxstock.strategy.indicators import enrich_kline_df
+
+    df = pd.DataFrame(
+        [
+            {"date": "2026-01-05", "open": 10.00, "high": 10.10, "low": 9.95, "close": 10.00, "volume": 100000, "amount": 1e6},
+            # Bombed board: touched 11.00 (+10%) but closed at 10.97 (+9.7%, previously passed high*0.996)
+            {"date": "2026-01-06", "open": 10.20, "high": 11.00, "low": 10.15, "close": 10.97, "volume": 180000, "amount": 1.9e6},
+            # Bombed by 1 cent: touched 12.07 but closed at 12.06 -> still NOT sealed limit-up
+            {"date": "2026-01-07", "open": 11.20, "high": 12.07, "low": 11.10, "close": 12.06, "volume": 190000, "amount": 2.2e6},
+            # Sealed limit-up: close == high == 13.27 (+10.03%)
+            {"date": "2026-01-08", "open": 12.30, "high": 13.27, "low": 12.20, "close": 13.27, "volume": 200000, "amount": 2.5e6},
+        ]
+    )
+    enriched = enrich_kline_df(df, symbol="000001", name="平安测试")
+    assert bool(enriched.iloc[1]["is_limit_up"]) is False
+    assert bool(enriched.iloc[2]["is_limit_up"]) is False
+    assert bool(enriched.iloc[3]["is_limit_up"]) is True
+
+
+def test_b_point_amplitude_4_and_optional_below_zero():
+    """Default params accept amplitude >= 4% without requiring intraday dip below 0%, while strict toggle rejects it."""
+    import pandas as pd
+
+    rows = []
+    price = 10.0
+    # 6 baseline quiet bars
+    for i in range(6):
+        rows.append(
+            {
+                "date": f"2026-01-{i + 1:02d}",
+                "open": price,
+                "high": price * 1.01,
+                "low": price * 0.99,
+                "close": price,
+                "volume": 100000.0,
+                "amount": price * 100000.0,
+            }
+        )
+    # Origin (idx 6): first limit-up with 2.0x volume
+    c1 = round(price * 1.10, 2)
+    rows.append({"date": "2026-01-07", "open": 10.2, "high": c1, "low": 10.1, "close": c1, "volume": 200000.0, "amount": c1 * 200000.0})
+    # Launch Day 1..3 (idx 7..9): 3 consecutive limit-ups
+    prev = c1
+    for d in range(8, 11):
+        nxt = round(prev * 1.10, 2)
+        rows.append({"date": f"2026-01-{d:02d}", "open": round(prev * 1.03, 2), "high": nxt, "low": round(prev * 1.01, 2), "close": nxt, "volume": 220000.0, "amount": nxt * 220000.0})
+        prev = nxt
+    # Launch Day 4 (idx 10): first non-limit-up day, amplitude ~4.5%, low stays ABOVE 0% (+0.5%), close +1.0%
+    b_low = round(prev * 1.005, 2)
+    b_high = round(prev * 1.050, 2)
+    b_close = round(prev * 1.010, 2)
+    rows.append({"date": "2026-01-11", "open": round(prev * 1.03, 2), "high": b_high, "low": b_low, "close": b_close, "volume": 260000.0, "amount": b_close * 260000.0})
+
+    df = pd.DataFrame(rows)
+
+    default_params = StrategyParams()
+    assert default_params.min_amplitude_pct == 4.0
+    assert default_params.require_intraday_below_zero is False
+
+    res_default, _ = analyze_stock(df, symbol="000002", name="测试龙头", params=default_params, hot_rank=1)
+    assert res_default.status == "BUY_SIGNAL"
+    assert res_default.signal is not None
+    assert res_default.signal.buy_day_num == 4
+
+    strict_params = StrategyParams(require_intraday_below_zero=True)
+    res_strict, _ = analyze_stock(df, symbol="000002", name="测试龙头", params=strict_params, hot_rank=1)
+    assert res_strict.status != "BUY_SIGNAL"
+

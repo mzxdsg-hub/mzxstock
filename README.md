@@ -18,7 +18,7 @@
 | **起点判定** | 向前 `30` 个交易日内首次涨停，量比（相对前 5 日均量）在 `[1.5x, 3.0x]`；**超过 3 倍放弃** | `1.5x ~ 3.0x` |
 | **连板启动** | 起点后每 `5` 日为一周期，`2` 个周期内出现连续 `≥2` 板进入备选，`≥3` 板升级为强龙备选 | `5日 × 2周期` |
 | **明牌过滤** | 自动过滤全程无换手的一字连板股（如纯利好新闻驱动的新华传媒） | 默认开启 |
-| **B点买点** | 启动后第 `4` 至第 `7` 日内，首个非涨停日、日内振幅 `≥7%`、盘中跌破 0% 轴（甚至准地天） | 第 `4–7` 日 |
+| **B点买点** | 启动后第 `4` 至第 `7` 日内，首个非涨停日、日内振幅 `≥4%`（盘中跌破 0% 轴为非必要加分项，可勾选开启强校验） | 第 `4–7` 日 |
 | **仓位与风险** | 买点出现时间越靠后风险越小，按综合评分自动建议 `1/2仓` 或 `1/3仓` | `1/2` / `1/3` |
 | **安全访问** | 在项目根目录 `.env` 中配置 `MZXSTOCK_USER` / `MZXSTOCK_PASSWORD` 启用 Basic Auth 与单 IP 限流 | 默认开启限流 |
 
@@ -53,7 +53,7 @@ python3 -m mzxstock.cli scan --source live --top-n 30
 python3 -m mzxstock.cli scan --source sample
 
 # 运行历史回测（可自定义体感参数）
-python3 -m mzxstock.cli backtest --source sample --buy-start 4 --buy-end 7 --min-amp 7.0 --hold-days 4
+python3 -m mzxstock.cli backtest --source sample --buy-start 4 --buy-end 7 --min-amp 4.0 --hold-days 4
 ```
 
 ### 4. 运行测试

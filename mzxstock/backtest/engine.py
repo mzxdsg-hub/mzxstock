@@ -305,7 +305,7 @@ def run_param_grid(
     """Evaluate sensitivity across buy_window_start, min_amplitude_pct, and hold_days."""
     results: list[GridPoint] = []
     for b_start in (4, 5, 6):
-        for amp in (6.0, 8.0, 10.0):
+        for amp in (3.0, 4.0, 6.0):
             for hold in (3, 4, 5):
                 sp = base_strategy.model_copy(
                     update={

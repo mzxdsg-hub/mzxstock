@@ -12,10 +12,10 @@ const DEFAULT_PARAMS = {
   strong_consecutive_limit_ups: 3,
   buy_window_start: 4,
   buy_window_end: 7,
-  min_amplitude_pct: 7.0,
+  min_amplitude_pct: 4.0,
   require_below_zero_close: false,
   max_buy_day_pct_chg: 3.0,
-  require_intraday_below_zero: true,
+  require_intraday_below_zero: false,
   buy_signal_valid_days: 1,
   exclude_pure_one_word_boards: true,
 };
@@ -51,7 +51,7 @@ const PARAM_SPECS = {
   min_consecutive_limit_ups: { min: 2, max: 5, isInt: true },
   buy_window_start: { min: 2, max: 8, isInt: true },
   buy_window_end: { min: 4, max: 12, isInt: true },
-  min_amplitude_pct: { min: 2.0, max: 20.0, isInt: false, decimals: 1 },
+  min_amplitude_pct: { min: 1.0, max: 20.0, isInt: false, decimals: 1 },
   buy_signal_valid_days: { min: 1, max: 15, isInt: true },
 };
 
@@ -96,6 +96,7 @@ function readStrategyParams() {
     buy_window_end: bEnd,
     min_amplitude_pct: clampParam("min_amplitude_pct", $("num-min_amplitude_pct")?.value ?? $("p-min_amplitude_pct").value),
     buy_signal_valid_days: clampParam("buy_signal_valid_days", $("num-buy_signal_valid_days")?.value ?? $("p-buy_signal_valid_days")?.value ?? 1),
+    require_intraday_below_zero: Boolean($("p-require_intraday_below_zero")?.checked),
     require_below_zero_close: $("p-require_below_zero_close").checked,
     exclude_pure_one_word_boards: $("p-exclude_pure_one_word_boards").checked,
   };
@@ -1040,6 +1041,9 @@ function initEvents() {
     for (const key of Object.keys(PARAM_SPECS)) {
       const slider = $(`p-${key}`);
       if (slider) slider.value = DEFAULT_PARAMS[key];
+    }
+    if ($("p-require_intraday_below_zero")) {
+      $("p-require_intraday_below_zero").checked = DEFAULT_PARAMS.require_intraday_below_zero;
     }
     $("p-require_below_zero_close").checked = DEFAULT_PARAMS.require_below_zero_close;
     $("p-exclude_pure_one_word_boards").checked = DEFAULT_PARAMS.exclude_pure_one_word_boards;

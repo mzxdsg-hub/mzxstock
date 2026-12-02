@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>mzxstock · A股龙头首阴量化选股与回测终端</title>
   <meta name="description" content="跟随资金与情绪的A股龙头首阴量化选股扫描器、K线/分时形态标注与历史回测调优看板" />
-  <link rel="stylesheet" href="/static/styles.css?v=6" />
+  <link rel="stylesheet" href="/static/styles.css?v=7" />
 </head>
 <body>
   <header class="topbar">
@@ -125,9 +125,9 @@
         <div class="param-item">
           <div class="param-row">
             <span>日内最低振幅</span>
-            <span class="num-unit"><input type="number" class="param-num" id="num-min_amplitude_pct" min="2.0" max="20.0" step="0.5" value="7.0" />%</span>
+            <span class="num-unit"><input type="number" class="param-num" id="num-min_amplitude_pct" min="1.0" max="20.0" step="0.5" value="4.0" />%</span>
           </div>
-          <input type="range" id="p-min_amplitude_pct" min="2.0" max="20.0" step="0.5" value="7.0" />
+          <input type="range" id="p-min_amplitude_pct" min="1.0" max="20.0" step="0.5" value="4.0" />
         </div>
 
         <div class="param-item">
@@ -137,6 +137,11 @@
           </div>
           <input type="range" id="p-buy_signal_valid_days" min="1" max="15" step="1" value="1" />
         </div>
+
+        <label class="toggle-item">
+          <input type="checkbox" id="p-require_intraday_below_zero" />
+          <span>要求盘中跌破0%轴(非必要)</span>
+        </label>
 
         <label class="toggle-item">
           <input type="checkbox" id="p-require_below_zero_close" />
@@ -796,7 +801,7 @@
         <div class="spec-grid">
           <article class="panel-box spec-card">
             <h3>1. 龙头首阴核心逻辑</h3>
-            <p>整体遵循<strong>「钱去哪里跟随哪里，哪里钱热去哪里」</strong>。适配偏熊市 / 震荡市下的中小票与行业 3–5 日快速轮动：30 日内首次涨停且量比 <strong>1.5–3.0x</strong>（超 3x 放弃）→ 2 个 5 日周期内走出 ≥2 连板（3 板强龙）→ 启动第 4–7 日首阴大振幅、踩 0 轴下方触发 B 点。</p>
+            <p>整体遵循<strong>「钱去哪里跟随哪里，哪里钱热去哪里」</strong>。适配偏熊市 / 震荡市下的中小票与行业 3–5 日快速轮动：30 日内首次涨停（严格封死最高价）且量比 <strong>1.5–3.0x</strong>（超 3x 放弃）→ 2 个 5 日周期内走出 ≥2 连板（3 板强龙）→ 启动第 4–7 日首阴振幅 ≥4%（盘中跌破 0% 轴为可选加分项）触发 B 点。</p>
           </article>
 
           <article class="panel-box spec-card">
@@ -829,7 +834,7 @@
     </main>
   </div>
 
-  <script src="/static/app.js?v=6"></script>
-  <script src="/static/modules.js?v=6"></script>
+  <script src="/static/app.js?v=7"></script>
+  <script src="/static/modules.js?v=7"></script>
 </body>
 </html>

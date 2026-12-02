@@ -10,14 +10,14 @@ def get_limit_up_threshold(symbol: str, name: str = "") -> float:
     """Return the A-share limit-up percentage threshold based on board & ST status."""
     clean_name = (name or "").upper()
     if "ST" in clean_name:
-        return 4.8
+        return 4.85
 
     code = str(symbol).strip()
     if code.startswith(("300", "301", "688", "689")):
-        return 19.7
+        return 19.8
     if code.startswith(("8", "4", "92")):
-        return 29.7
-    return 9.8
+        return 29.8
+    return 9.85
 
 
 def enrich_kline_df(
@@ -82,8 +82,8 @@ def enrich_kline_df(
     exact_limit_px = np.floor(out["prev_close"] * (1.0 + limit_rate) * 100.0 + 0.5) / 100.0
     reached_limit = (out["close"] >= exact_limit_px - 1e-6) | (out["pct_chg"] >= limit_thresh)
 
-    # Sealed at high & reached limit-up price
-    out["is_limit_up"] = reached_limit & (out["close"] >= out["high"] * 0.996)
+    # Strictly sealed at exact daily high (close == high, excluding bombed boards / 炸板回落)
+    out["is_limit_up"] = reached_limit & ((out["high"] - out["close"]).abs() <= 1e-4)
 
     # Pure one-word board (一字板: open == high == low == close)
     out["is_one_word"] = out["is_limit_up"] & (

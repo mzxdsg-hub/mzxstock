@@ -272,6 +272,8 @@ def _evaluate_single_wave(
         span = max(1, params.buy_window_end - params.buy_window_start)
         lateness_ratio = (buy_day_num - params.buy_window_start) / span
         base_score += 10.0 + 10.0 * lateness_ratio
+        if low_pct < 0:
+            base_score += 3.0
         if amp >= params.min_amplitude_pct + 4.0:
             base_score += 4.0
         if is_ditian:
