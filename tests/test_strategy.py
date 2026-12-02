@@ -138,3 +138,15 @@ def test_anomaly_and_multi_board():
     assert mb is not None
     assert mb["boards_in_window"] == 4
     assert mb["is_consecutive"] is True
+
+
+def test_multi_wave_second_b_point_not_blocked():
+    """大众交通 (600611) has Wave 1 expired B-point + Wave 2 fresh B-point within 30 days; must detect Wave 2 today!"""
+    provider = SampleDataProvider()
+    df = provider.get_kline("600611")
+    res, _ = analyze_stock(df, symbol="600611", name="大众交通", params=StrategyParams(), hot_rank=5)
+    assert res.status == "BUY_SIGNAL"
+    assert res.signal is not None
+    assert res.signal.days_since_buy == 0
+    assert res.signal.buy_idx == len(df) - 1
+    assert res.signal.origin_idx >= 28  # Wave 2 origin, NOT stuck on Wave 1 origin (idx 10)

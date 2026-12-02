@@ -85,14 +85,14 @@ def _find_consecutive_runs(is_limit_up: pd.Series, start_idx: int, end_idx: int)
     return runs
 
 
-def _evaluate_window(
+def _evaluate_single_wave(
     df: pd.DataFrame,
     window_start: int,
     window_end: int,
     params: StrategyParams,
     hot_rank: Optional[int] = None,
-) -> tuple[StatusType, Optional[PatternSignal], Optional[str]]:
-    """Evaluate a single lookback window [window_start, window_end] inclusive."""
+) -> tuple[StatusType, Optional[PatternSignal], Optional[str], int]:
+    """Evaluate one wave starting at or after `window_start`, returning (status, signal, filter_reason, next_cursor)."""
     # Step 1: 向前寻找30个交易日内，第一次涨停且量比在 [min_origin_vol_ratio, max_origin_vol_ratio]
     origin_idx: Optional[int] = None
     first_limit_up_idx: Optional[int] = None
@@ -121,6 +121,7 @@ def _evaluate_window(
                         ],
                     ),
                     f"起点爆量淘汰({vr:.2f}x > {params.max_origin_vol_ratio:.1f}x)",
+                    i + 1,
                 )
 
     if origin_idx is None:
@@ -129,8 +130,9 @@ def _evaluate_window(
                 "WATCH",
                 None,
                 f"窗口内首次涨停量比 {first_limit_up_vr:.2f}x 不足 {params.min_origin_vol_ratio:.1f}x",
+                window_end + 1,
             )
-        return ("WATCH", None, f"近{params.origin_lookback_days}个交易日内无涨停起点")
+        return ("WATCH", None, f"近{params.origin_lookback_days}个交易日内无涨停起点", window_end + 1)
 
     origin_vr = float(df["vol_ratio"].iloc[origin_idx])
     origin_date = str(df["date"].iloc[origin_idx])
@@ -147,7 +149,7 @@ def _evaluate_window(
             origin_pct_chg=round(origin_pct, 2),
             reasons=[f"刚出现合规起点({origin_date}，量比{origin_vr:.2f}x)，等待周期内连板启动"],
         )
-        return ("WATCH", sig, None)
+        return ("WATCH", sig, None, window_end + 1)
 
     # Also allow the consecutive run that started inside the 2 cycles to extend past search_end
     runs = _find_consecutive_runs(df["is_limit_up"], search_start, window_end)
@@ -168,7 +170,9 @@ def _evaluate_window(
                 f"已确认起点({origin_date}，量比{origin_vr:.2f}x)，但{params.max_cycles}个周期内尚未出现{params.min_consecutive_limit_ups}连板"
             ],
         )
-        return ("WATCH", sig, None)
+        # If the 2 cycles after origin_idx already elapsed without launching, allow scanning for a newer origin
+        next_cur = (origin_idx + 1) if (origin_idx + params.cycle_days * params.max_cycles < window_end) else (window_end + 1)
+        return ("WATCH", sig, None, next_cur)
 
     # Pick the strongest / primary consecutive limit-up run
     run_start, run_end = max(valid_runs, key=lambda r: (r[1] - r[0], -r[0]))
@@ -194,7 +198,7 @@ def _evaluate_window(
                     f"连续{consec_count}日全一字板，明牌消息缺乏换手，按规则过滤"
                 ],
             )
-            return ("FILTERED", sig, "明牌一字连板过滤")
+            return ("FILTERED", sig, "明牌一字连板过滤", run_end + 1)
 
     # Define Launch Box start: if the day immediately before run_start is a positive setup bar
     # (and after origin_idx), include it as Day 1 of launch (matching 东方海洋 1,2,3,4,5 box).
@@ -334,7 +338,16 @@ def _evaluate_window(
             suggested_position=final_pos,
             reasons=reasons,
         )
-        return (final_status, sig, None)
+        if final_status == "EXPIRED_BUY":
+            # Skip Wave 1's immediate second-wave rebound limit-ups right after B-point,
+            # then require at least 3 non-limit-up cooldown bars before a genuine Wave 2 origin.
+            rebound_end = buy_idx + 1
+            while rebound_end <= window_end and bool(df["is_limit_up"].iloc[rebound_end]):
+                rebound_end += 1
+            next_cur = rebound_end + 3
+        else:
+            next_cur = window_end + 1
+        return (final_status, sig, None, next_cur)
 
     # No B-point yet, still in candidate pool
     status: StatusType = (
@@ -362,7 +375,64 @@ def _evaluate_window(
         suggested_position="观望",
         reasons=reasons,
     )
-    return (status, sig, None)
+    next_cur = (launch_start_idx + params.buy_window_end) if current_day_num > params.buy_window_end else (window_end + 1)
+    return (status, sig, None, next_cur)
+
+
+def _evaluate_window(
+    df: pd.DataFrame,
+    window_start: int,
+    window_end: int,
+    params: StrategyParams,
+    hot_rank: Optional[int] = None,
+) -> tuple[StatusType, Optional[PatternSignal], Optional[str]]:
+    """
+    Progressively evaluate waves inside [window_start, window_end] inclusive.
+    If an earlier wave already expired (EXPIRED_BUY) or failed to launch within 2 cycles,
+    continue scanning forward so a fresh Wave 2 B-point or active candidate is never missed.
+    """
+    priority: dict[StatusType, int] = {
+        "BUY_SIGNAL": 5,
+        "STRONG_CANDIDATE": 4,
+        "CANDIDATE": 3,
+        "EXPIRED_BUY": 2,
+        "FILTERED": 1,
+        "WATCH": 0,
+    }
+
+    cursor = window_start
+    best: Optional[tuple[StatusType, Optional[PatternSignal], Optional[str]]] = None
+    best_rank = -1
+    max_iters = 12
+
+    for _ in range(max_iters):
+        if cursor > window_end:
+            break
+        status, sig, reason, next_cursor = _evaluate_single_wave(
+            df, cursor, window_end, params, hot_rank=hot_rank
+        )
+
+        # Treat a candidate wave whose buy_window already passed without B-point as lower priority than active waves
+        eff_rank = priority[status]
+        if status in ("STRONG_CANDIDATE", "CANDIDATE") and sig and sig.launch_start_idx is not None:
+            if (window_end - sig.launch_start_idx + 1) > params.buy_window_end:
+                eff_rank = 1
+
+        # Prefer higher priority; on ties prefer the newer (later) wave!
+        if best is None or eff_rank >= best_rank:
+            best = (status, sig, reason)
+            best_rank = eff_rank
+
+        if status == "BUY_SIGNAL":
+            break
+        # Recent FILTERED (e.g. current wave >3x volume or pure one-word boards) stops here
+        if status == "FILTERED" and sig and (window_end - sig.origin_idx) <= (params.cycle_days * params.max_cycles + params.buy_window_end):
+            break
+        if next_cursor <= cursor or next_cursor > window_end:
+            break
+        cursor = next_cursor
+
+    return best if best is not None else ("WATCH", None, f"近{params.origin_lookback_days}个交易日内无涨停起点")
 
 
 STATUS_LABELS: dict[StatusType, str] = {
