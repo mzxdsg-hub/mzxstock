@@ -223,3 +223,46 @@ def test_b_point_amplitude_4_and_optional_below_zero():
     res_strict, _ = analyze_stock(df, symbol="000002", name="测试龙头", params=strict_params, hot_rank=1)
     assert res_strict.status != "BUY_SIGNAL"
 
+
+def test_kline_history_store_and_cache_status(tmp_path):
+    """SQLite KlineHistoryStore persists closed historical bars and skips unclosed future bars."""
+    import pandas as pd
+    from mzxstock.data.cache_store import KlineHistoryStore
+
+    store = KlineHistoryStore(tmp_path / "history.db")
+    df = pd.DataFrame(
+        [
+            {"date": "2026-01-05", "open": 10.0, "high": 10.5, "low": 9.9, "close": 10.4, "volume": 1000, "pct_chg": 4.0, "turnover_rate": 3.2},
+            {"date": "2026-01-06", "open": 10.4, "high": 11.44, "low": 10.3, "close": 11.44, "volume": 2000, "pct_chg": 10.0, "turnover_rate": 6.5},
+            {"date": "2099-12-31", "open": 12.0, "high": 12.5, "low": 11.8, "close": 12.2, "volume": 1500, "pct_chg": 1.0, "turnover_rate": 2.0},
+        ]
+    )
+    saved = store.upsert_final_bars("002086", df)
+    assert saved == 2  # future date is not final
+
+    loaded = store.get_final_bars("002086", limit=10)
+    assert len(loaded) == 2
+    assert list(loaded["date"]) == ["2026-01-05", "2026-01-06"]
+
+    stats = store.get_persisted_stats()
+    assert stats["persisted_symbols"] == 1
+    assert stats["persisted_bars"] == 2
+    assert stats["latest_persisted_date"] == "2026-01-06"
+
+    client = TestClient(app)
+    r_cache = client.get("/api/cache/status")
+    assert r_cache.status_code == 200
+    c_data = r_cache.json()
+    assert "persisted_symbols" in c_data
+    assert c_data["interval_min"] == 10
+
+    r_home = client.get("/")
+    assert r_home.status_code == 200
+    html = r_home.text
+    assert "选股大盘" in html
+    assert "资金与监管异动" in html
+    assert 'id="param-help-popover"' in html
+    assert "no-inner-scroll" in html
+    assert 'data-tab="sentiment"' not in html
+
+

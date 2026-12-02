@@ -5,10 +5,12 @@ from __future__ import annotations
 import base64
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import asynccontextmanager
 import os
 from pathlib import Path
 import re
 import secrets
+import threading
 import time
 from typing import Literal, Optional
 
@@ -33,19 +35,54 @@ STATIC_DIR = Path(__file__).parent / "static"
 SYMBOL_RE = re.compile(r"^\d{6}$")
 BOARD_CODE_RE = re.compile(r"^pt\d{6,14}$")
 
-_enable_docs = os.getenv("MZXSTOCK_ENABLE_DOCS", "0") == "1"
-app = FastAPI(
-    title="mzxstock · 龙头首阴量化看板",
-    version="0.2.0",
-    docs_url="/docs" if _enable_docs else None,
-    redoc_url="/redoc" if _enable_docs else None,
-    openapi_url="/openapi.json" if _enable_docs else None,
-)
-app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
-
 _sample_provider = SampleDataProvider()
 _tencent_provider = TencentProvider()
 _akshare_provider = AKShareProvider()
+
+_prewarm_stop = threading.Event()
+
+
+def _prewarm_loop() -> None:
+    """Background daemon: pre-warms hot pool & sentiment every 10 min in trading hours, locked after close."""
+    # Give uvicorn 2 seconds to finish binding before first gentle warm
+    if _prewarm_stop.wait(2.0):
+        return
+    while not _prewarm_stop.is_set():
+        try:
+            _tencent_provider.warm_hot_pool(top_n=30)
+        except Exception:
+            pass
+        wait_sec = 600.0 if _tencent_provider._is_market_hours() else 1800.0
+        if _prewarm_stop.wait(wait_sec):
+            break
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    enable_prewarm = os.getenv("MZXSTOCK_ENABLE_PREWARM", "1") == "1" and not os.getenv("PYTEST_CURRENT_TEST")
+    worker: Optional[threading.Thread] = None
+    if enable_prewarm:
+        _prewarm_stop.clear()
+        worker = threading.Thread(target=_prewarm_loop, name="mzxstock-prewarm", daemon=True)
+        worker.start()
+    try:
+        yield
+    finally:
+        _prewarm_stop.set()
+        if worker and worker.is_alive():
+            worker.join(timeout=1.0)
+
+
+_enable_docs = os.getenv("MZXSTOCK_ENABLE_DOCS", "0") == "1"
+app = FastAPI(
+    title="mzxstock · 龙头首阴量化看板",
+    version="0.3.0",
+    docs_url="/docs" if _enable_docs else None,
+    redoc_url="/redoc" if _enable_docs else None,
+    openapi_url="/openapi.json" if _enable_docs else None,
+    lifespan=_lifespan,
+)
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 # In-memory sliding-window rate limiter per client IP
 _rate_buckets: dict[str, deque[float]] = defaultdict(deque)
@@ -137,6 +174,11 @@ def _load_dataset_pool(source: Literal["sample", "live"], top_n: int):
         for label, provider in (("腾讯财经", _tencent_provider), ("AKShare", _akshare_provider)):
             try:
                 hot = provider.get_hot_stocks(top_n=top_n)
+                if provider is _tencent_provider:
+                    try:
+                        _tencent_provider.get_realtime_quotes_batch([s.symbol for s in hot])
+                    except Exception:
+                        pass
                 pool = []
                 kline_err: Optional[str] = None
                 with ThreadPoolExecutor(max_workers=3) as ex:
@@ -175,7 +217,12 @@ def index():
 
 @app.get("/api/health")
 def health():
-    return {"status": "ok", "version": "0.1.0"}
+    return {"status": "ok", "version": "0.3.0"}
+
+
+@app.get("/api/cache/status")
+def api_cache_status():
+    return _tencent_provider.get_cache_status()
 
 
 @app.post("/api/scan")
@@ -275,29 +322,55 @@ def api_stock_detail(symbol: str, req: StockDetailRequest):
         hot_rank=hot_rank,
     )
 
-    # Intraday ticks: for sample data, show B-point day's intraday if present!
+    # Intraday ticks, F10 profile, and benchmark index (parallelized for cold cache; <30ms when pre-warmed)
     intraday: dict = {"symbol": code, "date": "", "prev_close": 0.0, "ticks": []}
+    profile: dict = {
+        "symbol": code,
+        "industry": "",
+        "sub_industry": "",
+        "region": "",
+        "concepts": [],
+        "float_mcap": 0.0,
+        "total_mcap": 0.0,
+        "turnover_rate": 0.0,
+    }
+    bench_df = None
+
     if actual_source == "sample":
         b_idx = analysis.signal.buy_idx if (analysis.signal and analysis.signal.buy_idx is not None) else None
         intraday = _sample_provider.get_intraday(code, bar_idx=b_idx)
-    else:
-        for provider in (_tencent_provider, _akshare_provider):
-            try:
-                intra = provider.get_intraday(code)
-                if intra.get("ticks"):
-                    intraday = intra
-                    break
-            except Exception:
-                continue
-
-    # F10 profile (industry, sub-industry, region, concepts, float market cap)
-    if actual_source == "sample":
         profile = _sample_provider.get_stock_profile(code)
     else:
-        try:
-            profile = _tencent_provider.get_stock_profile(code)
-        except Exception:
-            profile = {"symbol": code, "industry": "", "sub_industry": "", "region": "", "concepts": [], "float_mcap": 0.0, "total_mcap": 0.0, "turnover_rate": 0.0}
+        def _fetch_intra() -> dict:
+            for provider in (_tencent_provider, _akshare_provider):
+                try:
+                    intra = provider.get_intraday(code)
+                    if intra.get("ticks"):
+                        return intra
+                except Exception:
+                    continue
+            return intraday
+
+        def _fetch_profile() -> dict:
+            try:
+                return _tencent_provider.get_stock_profile(code)
+            except Exception:
+                return profile
+
+        def _fetch_bench():
+            try:
+                _, bench_code = get_board_and_benchmark(code, name)
+                return _tencent_provider.get_index_kline(bench_code, days=45)
+            except Exception:
+                return None
+
+        with ThreadPoolExecutor(max_workers=3) as ex:
+            f_intra = ex.submit(_fetch_intra)
+            f_prof = ex.submit(_fetch_profile)
+            f_bench = ex.submit(_fetch_bench)
+            intraday = f_intra.result()
+            profile = f_prof.result()
+            bench_df = f_bench.result()
 
     bars = []
     for idx, row in enriched.iterrows():
@@ -327,13 +400,6 @@ def api_stock_detail(symbol: str, req: StockDetailRequest):
         )
 
     # 3-tier abnormal fluctuation evaluation (1.1.2 单股分级异动提醒)
-    bench_df = None
-    if actual_source != "sample":
-        try:
-            _, bench_code = get_board_and_benchmark(code, name)
-            bench_df = _tencent_provider.get_index_kline(bench_code, days=45)
-        except Exception:
-            bench_df = None
     anomaly = evaluate_stock_anomaly(df, bench_df, symbol=code, name=name)
 
     return {
@@ -609,10 +675,10 @@ def api_multi_board(
 # 1.1.4 资金情绪总览
 # ============================================================
 @app.get("/api/sentiment")
-def api_sentiment():
+def api_sentiment(force: bool = False):
     try:
-        data = _tencent_provider.get_sentiment_summary()
-        data["updated_at"] = time.strftime("%H:%M:%S")
+        data = _tencent_provider.get_sentiment_summary(force=force)
+        data["updated_at"] = data.get("updated_at") or time.strftime("%H:%M:%S")
         return data
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"拉取资金情绪数据失败: {exc}")

@@ -292,7 +292,7 @@
     }
     $("sent-updated").textContent = "正在汇总全市场 5500+ 标的...";
     try {
-      const res = await fetch("/api/sentiment");
+      const res = await fetch(`/api/sentiment${force ? "?force=1" : ""}`);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       mState.sentimentData = await res.json();
       renderSentiment();
@@ -580,7 +580,10 @@
         renderAnomalies();
       });
     });
-    $("btn-refresh-anomaly")?.addEventListener("click", () => loadAnomalies(true));
+    $("btn-refresh-anomaly")?.addEventListener("click", () => {
+      loadAnomalies(true);
+      loadSentiment(true);
+    });
 
     // Sectors type tabs + hover lock
     document.querySelectorAll("#sector-type-tabs .pill").forEach((btn) => {
@@ -612,7 +615,7 @@
       }
     });
 
-    // Sentiment controls
+    // Sentiment controls (pinned at top of 选股大盘 + merged capital flow in 资金与监管异动)
     $("btn-refresh-sentiment")?.addEventListener("click", () => loadSentiment(true));
     document.querySelectorAll("#flow-period-tabs .pill").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -662,17 +665,19 @@
       }
       if (tab === "anomaly") {
         loadAnomalies(false);
+        loadSentiment(false);
       } else if (tab === "sectors") {
         loadSectors(true);
         mState.sectorTimer = setInterval(() => loadSectors(false), 30000);
-      } else if (tab === "sentiment") {
-        loadSentiment(false);
       } else if (tab === "multiboard") {
         loadMultiBoard(false);
       } else if (tab === "alerts") {
         evaluateAlerts();
       }
     };
+
+    // 2.4 Pinned homepage sentiment auto-loads immediately on startup
+    loadSentiment(false);
   }
 
   initModules();

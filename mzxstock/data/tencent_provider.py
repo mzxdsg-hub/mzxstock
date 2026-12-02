@@ -13,6 +13,7 @@ import pandas as pd
 import requests
 
 from mzxstock.data.akshare_provider import HotStockInfo
+from mzxstock.data.cache_store import KlineHistoryStore
 
 _CST = timezone(timedelta(hours=8))
 
@@ -31,7 +32,7 @@ class TencentProvider:
     def __init__(
         self,
         cache_dir: Optional[Path] = None,
-        cache_ttl_minutes: int = 5,
+        cache_ttl_minutes: int = 10,
         min_request_interval_sec: float = 0.22,
     ) -> None:
         self.cache_dir = cache_dir or (Path.cwd() / ".mzxstock_cache")
@@ -39,7 +40,18 @@ class TencentProvider:
         self.cache_ttl_minutes = cache_ttl_minutes
         self.min_interval = min_request_interval_sec
         self._rate_lock = threading.Lock()
+        self._mem_lock = threading.Lock()
+        self._mem_cache: dict[str, tuple[float, dict | list]] = {}
         self._last_req_ts = 0.0
+        self.history_store = KlineHistoryStore(self.cache_dir / "history.db")
+        self._warm_state: dict = {
+            "running": False,
+            "last_warm_at": "",
+            "last_warm_date": "",
+            "last_warm_post_close": False,
+            "warmed_count": 0,
+            "interval_min": cache_ttl_minutes,
+        }
         self.session = requests.Session()
         self.session.headers.update(self.HEADERS)
 
@@ -55,18 +67,45 @@ class TencentProvider:
         return r
 
     @staticmethod
-    def _is_market_hours() -> bool:
+    def _is_market_hours(now_cst: Optional[datetime] = None) -> bool:
         """Return True during A-share trading window (Mon-Fri 09:20-15:10 CST)."""
-        now = datetime.now(_CST)
+        now = now_cst or datetime.now(_CST)
         if now.weekday() >= 5:
             return False
         hhmm = now.hour * 100 + now.minute
         return 920 <= hhmm <= 1510
 
+    @classmethod
+    def _last_market_close_ts(cls, now_cst: Optional[datetime] = None) -> float:
+        """Return POSIX timestamp of the most recent A-share 15:05 CST close."""
+        now = now_cst or datetime.now(_CST)
+        d = now.date()
+        # Walk back to latest weekday whose 15:05 CST is in the past
+        for offset in range(7):
+            cand_date = d - timedelta(days=offset)
+            if cand_date.weekday() >= 5:
+                continue
+            close_dt = datetime(
+                cand_date.year, cand_date.month, cand_date.day, 15, 5, 0, tzinfo=_CST
+            )
+            if close_dt <= now:
+                return close_dt.timestamp()
+        return (now - timedelta(hours=18)).timestamp()
+
+    def _is_cache_fresh(self, cached_ts: float, intraday: bool = False) -> bool:
+        """Check whether a cache timestamp is still valid under 10-min trading / post-close lock policy."""
+        now_ts = time.time()
+        if self._is_market_hours():
+            ttl_sec = self.cache_ttl_minutes * 60.0
+            return (now_ts - cached_ts) <= ttl_sec
+        # Outside market hours: once fetched after the latest market close, keep locked (up to 18h)
+        last_close = self._last_market_close_ts()
+        return cached_ts >= last_close and (now_ts - cached_ts) <= 18 * 3600.0
+
     def _effective_ttl(self, intraday: bool = False) -> timedelta:
         if not self._is_market_hours():
-            return timedelta(minutes=60)
-        return timedelta(minutes=2 if intraday else self.cache_ttl_minutes)
+            return timedelta(hours=12)
+        return timedelta(minutes=self.cache_ttl_minutes)
 
     @staticmethod
     def _clean_symbol(raw: str) -> str:
@@ -95,18 +134,32 @@ class TencentProvider:
         return self.cache_dir / f"tx_{safe}.json"
 
     def _read_cache(self, key: str, intraday: bool = False) -> Optional[dict | list]:
+        with self._mem_lock:
+            mem = self._mem_cache.get(key)
+            if mem is not None:
+                ts, payload = mem
+                if self._is_cache_fresh(ts, intraday=intraday):
+                    return payload
+                self._mem_cache.pop(key, None)
+
         p = self._cache_path(key)
         if not p.exists():
             return None
-        mtime = datetime.fromtimestamp(p.stat().st_mtime)
-        if datetime.now() - mtime > self._effective_ttl(intraday=intraday):
+        mtime_ts = p.stat().st_mtime
+        if not self._is_cache_fresh(mtime_ts, intraday=intraday):
             return None
         try:
-            return json.loads(p.read_text(encoding="utf-8"))
+            payload = json.loads(p.read_text(encoding="utf-8"))
+            with self._mem_lock:
+                self._mem_cache[key] = (mtime_ts, payload)
+            return payload
         except Exception:
             return None
 
     def _write_cache(self, key: str, payload: dict | list) -> None:
+        now_ts = time.time()
+        with self._mem_lock:
+            self._mem_cache[key] = (now_ts, payload)
         try:
             self._cache_path(key).write_text(
                 json.dumps(payload, ensure_ascii=False), encoding="utf-8"
@@ -296,19 +349,8 @@ class TencentProvider:
         tx = cls._to_tx_code(symbol)
         return tx[:2].upper() + tx[2:]
 
-    def get_realtime_quote(self, symbol: str) -> dict:
-        """Fetch real-time snapshot (name, OHLCV, pct_chg, turnover_rate, float/total mcap) via qt.gtimg.cn."""
-        tx_code = self._to_tx_code(symbol)
-        cache_key = f"qt_{tx_code}"
-        cached = self._read_cache(cache_key, intraday=True)
-        if isinstance(cached, dict) and cached.get("symbol"):
-            return cached
-
-        r = self._gentle_get(f"https://qt.gtimg.cn/q={tx_code}", timeout=6)
-        text = r.text
-        if '="' not in text:
-            return {}
-        parts = text.split('="', 1)[1].split("~")
+    @classmethod
+    def _parse_qt_parts(cls, symbol: str, parts: list[str]) -> dict:
         if len(parts) < 46 or not parts[1].strip():
             return {}
 
@@ -320,8 +362,8 @@ class TencentProvider:
 
         ts_raw = parts[30] if len(parts) > 30 else ""
         date_str = f"{ts_raw[:4]}-{ts_raw[4:6]}-{ts_raw[6:8]}" if len(ts_raw) >= 8 else ""
-        snap = {
-            "symbol": self._clean_symbol(symbol),
+        return {
+            "symbol": cls._clean_symbol(symbol),
             "name": parts[1].strip(),
             "date": date_str,
             "close": round(_f(3), 2),
@@ -336,8 +378,57 @@ class TencentProvider:
             "float_mcap": round(_f(44), 2),
             "total_mcap": round(_f(45), 2),
         }
-        self._write_cache(cache_key, snap)
+
+    def get_realtime_quote(self, symbol: str) -> dict:
+        """Fetch real-time snapshot (name, OHLCV, pct_chg, turnover_rate, float/total mcap) via qt.gtimg.cn."""
+        tx_code = self._to_tx_code(symbol)
+        cache_key = f"qt_{tx_code}"
+        cached = self._read_cache(cache_key, intraday=True)
+        if isinstance(cached, dict) and cached.get("symbol"):
+            return cached
+
+        r = self._gentle_get(f"https://qt.gtimg.cn/q={tx_code}", timeout=6)
+        text = r.text
+        if '="' not in text:
+            return {}
+        parts = text.split('="', 1)[1].split("~")
+        snap = self._parse_qt_parts(symbol, parts)
+        if snap:
+            self._write_cache(cache_key, snap)
         return snap
+
+    def get_realtime_quotes_batch(self, symbols: list[str]) -> dict[str, dict]:
+        """Batch-fetch real-time snapshots in 1 HTTP request per 40 stocks via qt.gtimg.cn."""
+        result: dict[str, dict] = {}
+        missing: list[tuple[str, str]] = []
+        for sym in symbols:
+            code = self._clean_symbol(sym)
+            tx_code = self._to_tx_code(code)
+            cached = self._read_cache(f"qt_{tx_code}", intraday=True)
+            if isinstance(cached, dict) and cached.get("symbol"):
+                result[code] = cached
+            else:
+                missing.append((code, tx_code))
+
+        for i in range(0, len(missing), 40):
+            chunk = missing[i : i + 40]
+            q_str = ",".join(tx for _, tx in chunk)
+            try:
+                r = self._gentle_get(f"https://qt.gtimg.cn/q={q_str}", timeout=8)
+                for line in r.text.splitlines():
+                    if '="' not in line:
+                        continue
+                    head, body = line.split('="', 1)
+                    tx_code = head.replace("v_", "").strip().lower()
+                    parts = body.rstrip('";').split("~")
+                    code = self._clean_symbol(tx_code)
+                    snap = self._parse_qt_parts(code, parts)
+                    if snap:
+                        self._write_cache(f"qt_{tx_code}", snap)
+                        result[code] = snap
+            except Exception:
+                continue
+        return result
 
     def _get_kline_sohu(self, symbol: str, days: int = 60) -> pd.DataFrame:
         """Fetch historical A-share daily OHLCV + turnover_rate from Sohu hisHq (works for SH/SZ/BJ 920xxx on AWS)."""
@@ -408,21 +499,80 @@ class TencentProvider:
         df = pd.DataFrame(rows).tail(days).reset_index(drop=True)
         return df
 
-    def get_kline(self, symbol: str, days: int = 60) -> pd.DataFrame:
-        """Fetch daily OHLCV K-line (Tencent newfqkline -> Sohu hisHq [incl. BSE 920xxx] -> Yahoo Finance)."""
-        tx_code = self._to_tx_code(symbol)
-        cache_key = f"kline_{tx_code}_{days}"
-        cached = self._read_cache(cache_key)
-        if isinstance(cached, list) and cached:
-            return pd.DataFrame(cached)
+    @staticmethod
+    def _overlay_live_quote_on_df(hist_df: pd.DataFrame, snap: dict) -> pd.DataFrame:
+        """Append or update today's live bar onto persisted historical bars."""
+        if not snap or not snap.get("date") or snap.get("close", 0) <= 0 or snap.get("open", 0) <= 0:
+            return hist_df
+        rows = hist_df.to_dict(orient="records")
+        live_row = {
+            "date": snap["date"],
+            "open": snap["open"],
+            "close": snap["close"],
+            "low": snap["low"] or min(snap["open"], snap["close"]),
+            "high": snap["high"] or max(snap["open"], snap["close"]),
+            "volume": snap["volume"],
+            "pct_chg": snap["pct_chg"],
+            "turnover_rate": snap["turnover_rate"],
+        }
+        if rows and rows[-1]["date"] == snap["date"]:
+            rows[-1] = live_row
+        elif not rows or snap["date"] > rows[-1]["date"]:
+            rows.append(live_row)
+        return pd.DataFrame(rows)
 
+    def get_kline(self, symbol: str, days: int = 60) -> pd.DataFrame:
+        """
+        Fetch daily OHLCV K-line with 3-tier caching:
+        1) In-memory + disk 10-min/post-close hot cache (unified per symbol)
+        2) Persistent SQLite closed historical bars + tiny qt.gtimg.cn live overlay (zero history re-fetch!)
+        3) Upstream fallback (Tencent newfqkline -> Sohu hisHq [incl. BSE 920xxx] -> Yahoo Finance)
+        """
+        code = self._clean_symbol(symbol)
+        tx_code = self._to_tx_code(code)
+        fetch_days = max(days, 90)
+        cache_key = f"kline_{tx_code}"
+
+        # Tier 1: Hot memory/disk cache (fresh within 10-min trading slot or locked after close)
+        cached = self._read_cache(cache_key)
+        if isinstance(cached, list) and len(cached) >= min(days, 3):
+            return pd.DataFrame(cached).tail(days).reset_index(drop=True)
+
+        # Tier 2: Persistent SQLite closed bars + single live quote overlay
+        try:
+            hist_df = self.history_store.get_final_bars(code, limit=fetch_days)
+            if len(hist_df) >= min(days, 40):
+                last_dt_str = str(hist_df.iloc[-1]["date"])
+                now_cst = datetime.now(_CST)
+                last_dt = datetime.strptime(last_dt_str, "%Y-%m-%d").date()
+                gap_days = (now_cst.date() - last_dt).days
+                # If persisted history is within 4 calendar days (covers weekends/holidays),
+                # only overlay the tiny qt.gtimg.cn realtime quote without re-pulling history!
+                if gap_days <= 4:
+                    snap = self.get_realtime_quote(code)
+                    if snap and snap.get("date"):
+                        snap_dt = datetime.strptime(snap["date"], "%Y-%m-%d").date()
+                        # Ensure no missing trading day between last_dt and snap_dt (<=4 cal days & <=1 trading day gap)
+                        if (snap_dt - last_dt).days <= 4 and (
+                            snap["date"] == last_dt_str
+                            or (snap_dt.weekday() == 0 and (snap_dt - last_dt).days <= 3)
+                            or (snap_dt - last_dt).days <= 1
+                        ):
+                            merged_df = self._overlay_live_quote_on_df(hist_df, snap)
+                            self.history_store.upsert_final_bars(code, merged_df.tail(2))
+                            self._write_cache(cache_key, merged_df.to_dict(orient="records"))
+                            return merged_df.tail(days).reset_index(drop=True)
+        except Exception:
+            pass
+
+        # Tier 3: Cold fetch from upstream (and persist closed bars to SQLite permanently)
         df = pd.DataFrame()
-        # 1. Tencent newfqkline (supports SH/SZ/BJ 920xxx + turnover_rate; skips if 501 WAF active)
+        # 3a. Tencent newfqkline (supports SH/SZ/BJ 920xxx + turnover_rate; skips if 501 WAF active)
         if time.monotonic() >= getattr(self, "_ifzq_blocked_until", 0.0):
             try:
                 url = (
                     "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get"
-                    f"?param={tx_code},day,,,{days},qfq"
+                    f"?param={tx_code},day,,,{fetch_days},qfq"
                 )
                 r = self._gentle_get(url, timeout=8)
                 payload = r.json()
@@ -458,24 +608,26 @@ class TencentProvider:
             except Exception:
                 pass
 
-        # 2. Sohu hisHq fallback (works on AWS for ALL SH/SZ/BJ 920xxx + includes turnover_rate)
+        # 3b. Sohu hisHq fallback (works on AWS for ALL SH/SZ/BJ 920xxx + includes turnover_rate)
         if df.empty or len(df) < 3:
             try:
-                sohu_df = self._get_kline_sohu(symbol, days=days)
+                sohu_df = self._get_kline_sohu(code, days=fetch_days)
                 if len(sohu_df) > len(df):
                     df = sohu_df
             except Exception:
                 pass
 
-        # 3. Yahoo Finance fallback (SH/SZ)
+        # 3c. Yahoo Finance fallback (SH/SZ)
         if df.empty:
             try:
-                df = self._get_kline_yahoo(symbol, days=days)
+                df = self._get_kline_yahoo(code, days=fetch_days)
             except Exception:
                 pass
 
         if not df.empty:
+            self.history_store.upsert_final_bars(code, df)
             self._write_cache(cache_key, df.to_dict(orient="records"))
+            return df.tail(days).reset_index(drop=True)
         return df
 
     def get_stock_name(self, symbol: str) -> str:
@@ -907,8 +1059,12 @@ class TencentProvider:
             self._write_cache(cache_key, normalized)
         return normalized
 
-    def get_sentiment_summary(self) -> dict:
+    def get_sentiment_summary(self, force: bool = False) -> dict:
         """Compute full-market sentiment (1.1.4): breadth, turnover, limit stats, cap tiers, capital flow, 3d history."""
+        if not force:
+            cached = self._read_cache("sentiment_summary")
+            if isinstance(cached, dict) and cached.get("date"):
+                return dict(cached)
         snapshot = self.get_market_snapshot()
         sh_df = self.get_index_kline("sh000001", days=10)
         sz_df = self.get_index_kline("sz399001", days=10)
@@ -1086,7 +1242,7 @@ class TencentProvider:
         else:
             mood_label = "冰点 / 谨慎防守"
 
-        return {
+        payload = {
             "date": trade_date,
             "mood": {"score": mood_score, "label": mood_label},
             "breadth": {
@@ -1120,4 +1276,102 @@ class TencentProvider:
             },
             "history_3d": history_3d,
         }
+        self._write_cache("sentiment_summary", payload)
+        return payload
+
+    def warm_hot_pool(self, top_n: int = 30) -> dict:
+        """
+        Gently pre-warm market sentiment, benchmark indices, and top-N hot stocks
+        (K-lines, intraday ticks, F10 profiles) into server cache/SQLite.
+        Skips any item already fresh in cache so no duplicate upstream calls are made.
+        """
+        now_cst = datetime.now(_CST)
+        today_str = now_cst.strftime("%Y-%m-%d")
+        in_market = self._is_market_hours(now_cst)
+
+        # Outside trading hours: if today's post-close warm already completed, skip completely
+        if (
+            not in_market
+            and self._warm_state.get("last_warm_post_close")
+            and self._warm_state.get("last_warm_date") == today_str
+        ):
+            return self.get_cache_status()
+
+        if self._warm_state.get("running"):
+            return self.get_cache_status()
+
+        self._warm_state["running"] = True
+        warmed = 0
+        try:
+            # 1. Warm benchmark indices (used by sentiment & anomaly checks)
+            for bcode in ("sh000001", "sz399001", "sz399006", "sh000688"):
+                try:
+                    self.get_index_kline(bcode, days=45)
+                except Exception:
+                    pass
+
+            # 2. Warm full-market sentiment snapshot (pinned on homepage)
+            try:
+                self.get_sentiment_summary()
+            except Exception:
+                pass
+
+            # 3. Warm hot pool quotes in 1 single batch request, then K-lines / intraday / F10
+            hot = self.get_hot_stocks(top_n=top_n)
+            syms = [s.symbol for s in hot]
+            try:
+                self.get_realtime_quotes_batch(syms)
+            except Exception:
+                pass
+
+            def _warm_one(sym: str) -> bool:
+                ok = False
+                try:
+                    df = self.get_kline(sym, days=90)
+                    if not df.empty:
+                        ok = True
+                except Exception:
+                    pass
+                try:
+                    self.get_intraday(sym)
+                except Exception:
+                    pass
+                try:
+                    self.get_stock_profile(sym)
+                except Exception:
+                    pass
+                return ok
+
+            with ThreadPoolExecutor(max_workers=2) as ex:
+                for res in ex.map(_warm_one, syms):
+                    if res:
+                        warmed += 1
+
+            self._warm_state.update(
+                {
+                    "last_warm_at": now_cst.strftime("%H:%M:%S"),
+                    "last_warm_date": today_str,
+                    "last_warm_post_close": not in_market,
+                    "warmed_count": warmed,
+                }
+            )
+        finally:
+            self._warm_state["running"] = False
+
+        return self.get_cache_status()
+
+    def get_cache_status(self) -> dict:
+        """Return server-side cache & persistent SQLite store telemetry."""
+        db_stats = self.history_store.get_persisted_stats()
+        return {
+            "market_open": self._is_market_hours(),
+            "interval_min": self.cache_ttl_minutes,
+            "running": bool(self._warm_state.get("running")),
+            "last_warm_at": self._warm_state.get("last_warm_at") or "",
+            "warmed_count": int(self._warm_state.get("warmed_count") or 0),
+            "persisted_symbols": db_stats["persisted_symbols"],
+            "persisted_bars": db_stats["persisted_bars"],
+            "latest_persisted_date": db_stats["latest_persisted_date"],
+        }
+
 

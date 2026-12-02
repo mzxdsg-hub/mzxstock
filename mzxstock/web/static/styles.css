@@ -194,14 +194,141 @@ body {
   display: none !important;
 }
 
-/* Workspace Grid */
+/* Workspace Grid: Left Vertical Nav (2.3) + Main Content */
 .workspace {
   display: grid;
-  grid-template-columns: 272px 1fr;
+  grid-template-columns: 186px minmax(0, 1fr);
   min-height: calc(100vh - 56px);
 }
 
-/* Left Sidebar */
+/* Topbar Cache Status Pill (2.1) */
+.topbar-center {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: 1;
+}
+
+.cache-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  background: var(--bg-root);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 4px 12px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.cache-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--down);
+  box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.22);
+  flex-shrink: 0;
+}
+
+.cache-pill.warming .cache-dot {
+  background: var(--amber);
+  box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.25);
+}
+
+/* Left Vertical Navigation Sidebar (2.3) */
+.left-nav {
+  background: var(--bg-surface);
+  border-right: 1px solid var(--border);
+  padding: 14px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  position: sticky;
+  top: 56px;
+  height: calc(100vh - 56px);
+  overflow-y: auto;
+}
+
+.left-nav-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  padding: 0 8px;
+}
+
+.nav-tabs.vertical {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  background: transparent;
+  padding: 0;
+  border: none;
+}
+
+.nav-tabs.vertical .nav-tab {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  text-align: left;
+  padding: 9px 11px;
+  border-radius: 6px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  border-left: 2px solid transparent;
+}
+
+.nav-tabs.vertical .nav-tab:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.nav-tabs.vertical .nav-tab.active {
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  border-left-color: var(--amber);
+  font-weight: 600;
+}
+
+.nav-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--border-strong);
+  flex-shrink: 0;
+}
+
+.nav-tabs.vertical .nav-tab.active .nav-dot {
+  background: var(--amber);
+}
+
+.left-nav-footer {
+  margin-top: auto;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.nav-tip {
+  background: var(--bg-root);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 9px 10px;
+  font-size: 11px;
+  color: var(--text-muted);
+  line-height: 1.5;
+}
+
+.nav-tip strong {
+  display: block;
+  color: var(--text-secondary);
+  margin-bottom: 3px;
+}
+
+/* Legacy sidebar fallback */
 .sidebar {
   background: var(--bg-surface);
   border-right: 1px solid var(--border);
@@ -381,8 +508,8 @@ input[type="range"] {
 
 /* Main Content */
 .main-content {
-  padding: 16px 20px;
-  overflow-x: hidden;
+  padding: 14px 18px 28px;
+  overflow-x: clip;
 }
 
 .tab-panel {
@@ -1245,13 +1372,225 @@ tr.rank-changed {
   color: var(--up);
 }
 
+/* ============================================================
+   26.12.2 Layout: Pinned Sentiment, Top 3-Col Params, ? Help Popover,
+   Full-Page Stock Table (No Inner Scroll) & Sticky Detail Panel
+   ============================================================ */
+.pinned-sentiment-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.compact-table {
+  max-height: none;
+  overflow-y: visible;
+}
+
+/* Top 3-Column Parameter Bar (2.3 & 2.5) */
+.top-params-panel {
+  gap: 12px;
+}
+
+.top-params-title-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.compact-btn {
+  padding: 6px 14px;
+  font-size: 12px;
+}
+
+.top-params-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.top-param-col {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding-right: 12px;
+  border-right: 1px solid rgba(34, 44, 60, 0.7);
+}
+
+.top-param-col:last-child {
+  padding-right: 0;
+  border-right: none;
+}
+
+.param-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.toggle-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-top: 4px;
+}
+
+.toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+/* 2.6 Parameter Help ? Icon & Floating Popover */
+.help-btn,
+.help-inline-tag {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-root);
+  color: var(--text-secondary);
+  font-size: 10px;
+  font-weight: 700;
+  font-family: var(--font-mono);
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.help-btn {
+  cursor: pointer;
+  transition: border-color 0.15s, color 0.15s, background 0.15s;
+}
+
+.help-btn:hover,
+.help-btn.active {
+  border-color: var(--amber);
+  color: var(--amber);
+  background: var(--amber-soft);
+}
+
+.help-popover {
+  position: fixed;
+  z-index: 90;
+  width: min(320px, calc(100vw - 24px));
+  background: #171f2e;
+  border: 1px solid rgba(245, 158, 11, 0.55);
+  border-radius: 8px;
+  padding: 11px 13px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+  color: var(--text-primary);
+}
+
+.help-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border);
+}
+
+.help-popover-head strong {
+  font-size: 13px;
+  color: var(--amber);
+}
+
+.help-popover-close {
+  background: transparent;
+  border: none;
+  color: var(--text-secondary);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0 4px;
+}
+
+.help-popover-close:hover {
+  color: var(--text-primary);
+}
+
+.help-popover-body {
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-secondary);
+  white-space: pre-line;
+}
+
+/* 2.2 Remove Inner Scrollbar on Screener Stock List + Sticky Right Detail */
+.no-inner-scroll .table-wrap.full-page-table {
+  max-height: none;
+  overflow-y: visible;
+}
+
+.chart-panel.sticky-detail {
+  position: sticky;
+  top: 68px;
+  align-self: start;
+}
+
+@media (max-width: 1280px) {
+  .top-params-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .top-param-col:nth-child(2) {
+    border-right: none;
+    padding-right: 0;
+  }
+}
+
 @media (max-width: 1200px) {
   .workspace {
     grid-template-columns: 1fr;
   }
-  .sidebar {
+  .left-nav {
+    position: static;
+    height: auto;
     border-right: none;
     border-bottom: 1px solid var(--border);
+    padding: 10px 14px;
+  }
+  .left-nav-title,
+  .left-nav-footer,
+  .topbar-center {
+    display: none;
+  }
+  .nav-tabs.vertical {
+    flex-direction: row;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .nav-tabs.vertical .nav-tab {
+    width: auto;
+    border-left: none;
+    border-bottom: 2px solid transparent;
+    padding: 6px 10px;
+  }
+  .nav-tabs.vertical .nav-tab.active {
+    border-bottom-color: var(--amber);
+  }
+  .chart-panel.sticky-detail {
+    position: static;
+  }
+  .top-params-grid {
+    grid-template-columns: 1fr;
+  }
+  .top-param-col {
+    border-right: none;
+    padding-right: 0;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--border);
+  }
+  .top-param-col:last-child {
+    border-bottom: none;
+    padding-bottom: 0;
   }
   .screener-layout,
   .dual-charts,

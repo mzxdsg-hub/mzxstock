@@ -334,16 +334,68 @@ function renderSingleAnomalyStrip(anom) {
   el.classList.remove("hidden");
 }
 
+const detailCache = new Map();
+let detailRequestSeq = 0;
+
+function getClientCacheSlot() {
+  const now = new Date();
+  const ymd = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+  // Bucket by 10-minute intervals so client cache aligns with 10-min server pre-warming
+  const slot = Math.floor((now.getHours() * 60 + now.getMinutes()) / 10);
+  return `${ymd}_${slot}`;
+}
+
+function renderStockDetailPayload(payload, fromClientCache = false) {
+  state.detailPayload = payload;
+  state.hoverIdx = -1;
+  if (payload.notice) showNotice(payload.notice);
+
+  const a = payload.analysis;
+  $("detail-title").textContent = `${a.name} (${a.symbol})`;
+  const cacheTag = fromClientCache ? ' <span class="badge badge-watch" title="命中浏览器端上缓存，0ms秒开">端上秒开</span>' : "";
+  $("detail-meta").innerHTML =
+    `${escHtml(a.sector || "A股")} · 最新 ${a.latest_close.toFixed(2)} (${fmtPct(a.latest_pct_chg)}) · ${badgeForStatus(a.status, a.status_label)}${cacheTag}`;
+
+  renderProfileStrip(payload.profile, a.name);
+  renderSingleAnomalyStrip(payload.anomaly);
+
+  const lastBar = payload.bars?.[payload.bars.length - 1];
+  if (lastBar) {
+    $("kline-hud").innerHTML = formatHudBar(lastBar);
+  }
+
+  const reasons = a.signal?.reasons?.length
+    ? a.signal.reasons
+    : [a.summary || "暂未触发龙头首阴形态"];
+  $("signal-reasons").innerHTML = reasons.map((r) => `<li>${escHtml(r)}</li>`).join("");
+
+  renderKlineChart();
+  renderIntradayChart();
+}
+
 async function loadStockDetail(symbol, name = "", sector = "", hotRank = null, sourceOverride = null) {
   state.selectedSymbol = symbol;
   renderScanTable();
+
+  const src = sourceOverride || state.source;
+  const strategy = readStrategyParams();
+  const cacheKey = `${src}|${symbol}|${JSON.stringify(strategy)}|${getClientCacheSlot()}`;
+
+  // Instant 0ms render on client-side cache hit (2.1)
+  if (detailCache.has(cacheKey)) {
+    renderStockDetailPayload(detailCache.get(cacheKey), true);
+    return;
+  }
+
+  const seq = ++detailRequestSeq;
+  $("detail-title").textContent = `${name || symbol} (${symbol}) · 加载中...`;
   try {
     const res = await fetch(`/api/stock/${encodeURIComponent(symbol)}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        source: sourceOverride || state.source,
-        strategy: readStrategyParams(),
+        source: src,
+        strategy,
         name,
         sector,
         hot_rank: hotRank,
@@ -354,30 +406,15 @@ async function loadStockDetail(symbol, name = "", sector = "", hotRank = null, s
       throw new Error(errData.detail || `HTTP ${res.status}`);
     }
     const payload = await res.json();
-    state.detailPayload = payload;
-    state.hoverIdx = -1;
-    if (payload.notice) showNotice(payload.notice);
-
-    const a = payload.analysis;
-    $("detail-title").textContent = `${a.name} (${a.symbol})`;
-    $("detail-meta").innerHTML = `${escHtml(a.sector || "A股")} · 最新 ${a.latest_close.toFixed(2)} (${fmtPct(a.latest_pct_chg)}) · ${badgeForStatus(a.status, a.status_label)}`;
-
-    renderProfileStrip(payload.profile, a.name);
-    renderSingleAnomalyStrip(payload.anomaly);
-
-    const lastBar = payload.bars?.[payload.bars.length - 1];
-    if (lastBar) {
-      $("kline-hud").innerHTML = formatHudBar(lastBar);
+    detailCache.set(cacheKey, payload);
+    if (detailCache.size > 120) {
+      const firstKey = detailCache.keys().next().value;
+      detailCache.delete(firstKey);
     }
-
-    const reasons = a.signal?.reasons?.length
-      ? a.signal.reasons
-      : [a.summary || "暂未触发龙头首阴形态"];
-    $("signal-reasons").innerHTML = reasons.map((r) => `<li>${escHtml(r)}</li>`).join("");
-
-    renderKlineChart();
-    renderIntradayChart();
+    if (seq !== detailRequestSeq) return;
+    renderStockDetailPayload(payload, false);
   } catch (err) {
+    if (seq !== detailRequestSeq) return;
     showNotice(`加载 ${symbol} 详情失败：${err.message}`);
   }
 }
@@ -1037,6 +1074,14 @@ function initEvents() {
     }
   });
 
+  $("btn-toggle-params")?.addEventListener("click", () => {
+    const body = $("top-params-body");
+    const btn = $("btn-toggle-params");
+    if (!body || !btn) return;
+    const hidden = body.classList.toggle("hidden");
+    btn.textContent = hidden ? "展开参数" : "收起参数";
+  });
+
   $("btn-reset-params").addEventListener("click", () => {
     for (const key of Object.keys(PARAM_SPECS)) {
       const slider = $(`p-${key}`);
@@ -1049,10 +1094,12 @@ function initEvents() {
     $("p-exclude_pure_one_word_boards").checked = DEFAULT_PARAMS.exclude_pure_one_word_boards;
     if ($("p-custom_keywords")) $("p-custom_keywords").value = "";
     syncParamLabels(true);
+    detailCache.clear();
     runScan();
   });
 
   $("btn-apply-scan").addEventListener("click", () => {
+    detailCache.clear();
     runScan();
     if ($("panel-backtest").classList.contains("active")) {
       runBacktest(false);
@@ -1102,8 +1149,158 @@ function initEvents() {
     renderIntradayChart();
     if (state.lastBacktest) renderEquityCurve(state.lastBacktest.equity_curve || []);
   });
+
+  initParamHelpPopovers();
+}
+
+/* ============================================================
+   2.6 PARAMETER HELP POPOVERS (? Click-to-Open / Close)
+   ============================================================ */
+const PARAM_HELP = {
+  hot_rank_top_n: {
+    title: "人气排行前 N 名",
+    body: "从腾讯实时「涨幅领涨榜 + 资金成交热榜」交替合并拉取前 N 只活跃股作为选龙池。\n默认 30 名兼顾龙头覆盖与扫描速度；调大可扫更多标的，但耗时略增。",
+  },
+  origin_lookback_days: {
+    title: "起点回看交易日",
+    body: "以最新交易日为基准，向前最多回看多少个交易日来寻找「首次涨停起点」。\n默认 30 天（约一个半月）；若希望过滤更早之前的老波段，可调小至 15–20 天。",
+  },
+  min_origin_vol_ratio: {
+    title: "起点最低量比",
+    body: "首板起点当日成交量 ÷ 前 5 日均量的最低门槛。\n默认 1.5x：要求启动首板具备明显温和放量，排除无量偷袭或流动性过差标的。",
+  },
+  max_origin_vol_ratio: {
+    title: "起点最高量比（超过放弃）",
+    body: "首板起点当日量比的上限红线。\n默认 3.0x：若首板瞬间爆量超过 3 倍，往往筹码松动或主力借涨停派发，系统将直接风控过滤。",
+  },
+  cycle_window: {
+    title: "周期天数 × 周期数",
+    body: "起点确认后，每「周期天数」为 1 个轮动周期，最多允许在「周期数」个周期内完成连板启动。\n默认 5 天 × 2 周期（共 10 个交易日），契合 A 股 3–5 日题材轮动节奏。",
+  },
+  min_consecutive_limit_ups: {
+    title: "最低连板数（备选门槛）",
+    body: "在启动周期内至少走出连续多少个严格封死最高价的涨停板，才进入备选池。\n默认 2 板（2 板进入连板备选，3 板及以上自动升级为强龙备选）。",
+  },
+  buy_signal_valid_days: {
+    title: "B点有效天数（1 = 仅今日）",
+    body: "控制触发 B 点后多少个交易日内仍高亮为「今日/有效B点」。\n默认 1 天：仅最新交易日当天刚触发的首阴 B 点标为「今日B点」，更早之前的自动归入「历史B点(N天前)」，避免陈旧信号反复提醒。",
+  },
+  custom_keywords: {
+    title: "自定义题材 / 字辈高亮",
+    body: "输入你关注的关键词（用逗号分隔，如：羊,洋,阳,稀土,算力）。\n系统会在扫描池与右侧 F10 概念标签中自动高亮匹配的股票名称与题材，方便盘中一眼抓玄学/主线。",
+  },
+  buy_window: {
+    title: "买点窗口（相对启动首日）",
+    body: "从连板启动首日计为第 1 天，规定首阴断板 B 点必须落在第「起–止」交易日之间。\n默认第 4–7 日：过早分歧（第 2–3 日）承接尚弱，第 5–7 日后出现的首阴往往辨识度高、风险相对更小。",
+  },
+  min_amplitude_pct: {
+    title: "日内最低振幅",
+    body: "首阴断板当日 (最高价 - 最低价) ÷ 昨收 的最低要求。\n默认 4.0%：确保断板日有足够换手与筹码分歧释放；调高（如 7%+）可只抓剧烈洗盘的强分歧标的。",
+  },
+  require_intraday_below_zero: {
+    title: "要求盘中跌破 0% 轴（非必要）",
+    body: "默认关闭（非必要条件）：只要满足首阴断板与振幅要求即可触发 B 点；盘中若跌破 0% 轴（水下分歧）会额外获得 +3 分评分加分。\n勾选后将变为硬门槛，只保留盘中最低价低于昨收的标的。",
+  },
+  require_below_zero_close: {
+    title: "严格要求 B 点 0 轴下方收盘",
+    body: "默认关闭（允许收红假阴线，收盘涨幅 ≤ +3% 即可）。\n勾选后强制要求首阴断板当日收盘为绿盘（涨幅 < 0%），适合偏保守的低吸风格。",
+  },
+  exclude_pure_one_word_boards: {
+    title: "过滤明牌全程一字连板",
+    body: "默认开启：自动剔除启动阶段全程无换手的一字板（如纯利好消息顶一字的新华传媒），避免开板即见顶接盘风险。",
+  },
+};
+
+function initParamHelpPopovers() {
+  const pop = $("param-help-popover");
+  const titleEl = $("help-popover-title");
+  const bodyEl = $("help-popover-body");
+  const closeBtn = $("help-popover-close");
+  if (!pop || !titleEl || !bodyEl) return;
+
+  let activeBtn = null;
+
+  const closePopover = () => {
+    pop.classList.add("hidden");
+    if (activeBtn) {
+      activeBtn.classList.remove("active");
+      activeBtn = null;
+    }
+  };
+
+  document.querySelectorAll(".help-btn[data-help]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const key = btn.dataset.help;
+      if (activeBtn === btn && !pop.classList.contains("hidden")) {
+        closePopover();
+        return;
+      }
+      const info = PARAM_HELP[key];
+      if (!info) return;
+
+      if (activeBtn) activeBtn.classList.remove("active");
+      activeBtn = btn;
+      activeBtn.classList.add("active");
+
+      titleEl.textContent = info.title;
+      bodyEl.textContent = info.body;
+      pop.classList.remove("hidden");
+
+      const rect = btn.getBoundingClientRect();
+      const popRect = pop.getBoundingClientRect();
+      let left = rect.left + rect.width / 2 - popRect.width / 2;
+      left = Math.max(12, Math.min(window.innerWidth - popRect.width - 12, left));
+      let top = rect.bottom + 8;
+      if (top + popRect.height > window.innerHeight - 12) {
+        top = Math.max(12, rect.top - popRect.height - 8);
+      }
+      pop.style.left = `${Math.round(left)}px`;
+      pop.style.top = `${Math.round(top)}px`;
+    });
+  });
+
+  closeBtn?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    closePopover();
+  });
+
+  document.addEventListener("click", (e) => {
+    if (!pop.classList.contains("hidden") && !pop.contains(e.target)) {
+      closePopover();
+    }
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") closePopover();
+  });
+}
+
+/* ============================================================
+   2.1 SERVER CACHE STATUS TELEMETRY
+   ============================================================ */
+async function refreshCacheStatus() {
+  const pill = $("cache-status-pill");
+  const txt = $("cache-status-text");
+  if (!pill || !txt) return;
+  try {
+    const res = await fetch("/api/cache/status");
+    if (!res.ok) return;
+    const s = await res.json();
+    pill.classList.toggle("warming", Boolean(s.running));
+    if (s.running) {
+      txt.textContent = `后台温和预热中 · 历史已落盘 ${s.persisted_symbols} 股`;
+    } else if (s.market_open) {
+      txt.textContent = `盘中缓存就绪 · 落盘 ${s.persisted_symbols} 股 · 每${s.interval_min}分钟预热${s.last_warm_at ? ` (${s.last_warm_at})` : ""}`;
+    } else {
+      txt.textContent = `盘后缓存锁定 · 落盘 ${s.persisted_symbols} 股 (${s.latest_persisted_date || "就绪"}) · 点击秒开`;
+    }
+  } catch (_) {}
 }
 
 syncParamLabels();
 initEvents();
 runScan();
+refreshCacheStatus();
+setInterval(refreshCacheStatus, 60000);

@@ -3,9 +3,9 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>mzxstock · A股龙头首阴量化选股与回测终端</title>
-  <meta name="description" content="跟随资金与情绪的A股龙头首阴量化选股扫描器、K线/分时形态标注与历史回测调优看板" />
-  <link rel="stylesheet" href="/static/styles.css?v=7" />
+  <title>mzxstock · 选股大盘与短线量化终端</title>
+  <meta name="description" content="跟随资金与情绪的A股选股大盘、三级异动监控、资金抢筹与历史回测终端" />
+  <link rel="stylesheet" href="/static/styles.css?v=8" />
 </head>
 <body>
   <header class="topbar">
@@ -13,20 +13,16 @@
       <span class="brand-mark">MZX</span>
       <div class="brand-text">
         <h1>mzxstock · 短线量化终端</h1>
-        <span class="brand-sub">跟随钱与情绪 · 龙头首阴 / 异动 / 题材 / 情绪</span>
+        <span class="brand-sub">跟随钱与情绪 · 选股大盘 / 资金与监管异动 / 热门题材</span>
       </div>
     </div>
 
-    <nav class="nav-tabs" role="tablist">
-      <button class="nav-tab active" data-tab="screener" id="tab-screener">每日选股</button>
-      <button class="nav-tab" data-tab="anomaly" id="tab-anomaly">异动监控</button>
-      <button class="nav-tab" data-tab="sectors" id="tab-sectors">热门题材</button>
-      <button class="nav-tab" data-tab="sentiment" id="tab-sentiment">资金情绪</button>
-      <button class="nav-tab" data-tab="multiboard" id="tab-multiboard">最近多板</button>
-      <button class="nav-tab" data-tab="alerts" id="tab-alerts">买点预警</button>
-      <button class="nav-tab" data-tab="backtest" id="tab-backtest">历史回测</button>
-      <button class="nav-tab" data-tab="spec" id="tab-spec">策略逻辑</button>
-    </nav>
+    <div class="topbar-center">
+      <span class="cache-pill" id="cache-status-pill" title="已收盘历史日K持久化存储，盘中每10分钟后台温和预热，点击秒开">
+        <i class="cache-dot"></i>
+        <span id="cache-status-text">云端缓存初始化中...</span>
+      </span>
+    </div>
 
     <div class="topbar-actions">
       <form class="quick-search" id="quick-search-form">
@@ -39,136 +35,287 @@
   <div id="notice-banner" class="notice-banner hidden"></div>
 
   <div class="workspace">
-    <!-- Left Sidebar: Tunable "体感" Strategy Parameters -->
-    <aside class="sidebar">
-      <div class="sidebar-header">
-        <h2>体感参数调节</h2>
-        <button class="btn-ghost" id="btn-reset-params" title="恢复默认参数">重置</button>
-      </div>
-
-      <div class="param-group">
-        <div class="param-group-title">选龙池 &amp; 起点放量 (支持滑块或手输)</div>
-        <div class="param-item">
-          <div class="param-row">
-            <span>人气排行前 N 名</span>
-            <span class="num-unit"><input type="number" class="param-num" id="num-hot_rank_top_n" min="5" max="100" step="1" value="30" />名</span>
-          </div>
-          <input type="range" id="p-hot_rank_top_n" min="5" max="100" step="5" value="30" />
-        </div>
-
-        <div class="param-item">
-          <div class="param-row">
-            <span>起点回看交易日</span>
-            <span class="num-unit"><input type="number" class="param-num" id="num-origin_lookback_days" min="10" max="60" step="1" value="30" />天</span>
-          </div>
-          <input type="range" id="p-origin_lookback_days" min="10" max="60" step="5" value="30" />
-        </div>
-
-        <div class="param-item">
-          <div class="param-row">
-            <span>起点最低量比</span>
-            <span class="num-unit"><input type="number" class="param-num" id="num-min_origin_vol_ratio" min="1.0" max="5.0" step="0.1" value="1.5" />x</span>
-          </div>
-          <input type="range" id="p-min_origin_vol_ratio" min="1.0" max="5.0" step="0.1" value="1.5" />
-        </div>
-
-        <div class="param-item">
-          <div class="param-row">
-            <span>起点最高量比(超过放弃)</span>
-            <span class="num-unit"><input type="number" class="param-num" id="num-max_origin_vol_ratio" min="1.5" max="8.0" step="0.1" value="3.0" />x</span>
-          </div>
-          <input type="range" id="p-max_origin_vol_ratio" min="1.5" max="8.0" step="0.2" value="3.0" />
+    <!-- Left Vertical Navigation Sidebar (2.3) -->
+    <aside class="left-nav" aria-label="功能导航">
+      <div class="left-nav-title">功能模块</div>
+      <nav class="nav-tabs vertical" role="tablist">
+        <button class="nav-tab active" data-tab="screener" id="tab-screener">
+          <span class="nav-dot"></span>选股大盘
+        </button>
+        <button class="nav-tab" data-tab="anomaly" id="tab-anomaly">
+          <span class="nav-dot"></span>资金与监管异动
+        </button>
+        <button class="nav-tab" data-tab="sectors" id="tab-sectors">
+          <span class="nav-dot"></span>热门题材
+        </button>
+        <button class="nav-tab" data-tab="multiboard" id="tab-multiboard">
+          <span class="nav-dot"></span>最近多板
+        </button>
+        <button class="nav-tab" data-tab="alerts" id="tab-alerts">
+          <span class="nav-dot"></span>买点预警
+        </button>
+        <button class="nav-tab" data-tab="backtest" id="tab-backtest">
+          <span class="nav-dot"></span>历史回测
+        </button>
+        <button class="nav-tab" data-tab="spec" id="tab-spec">
+          <span class="nav-dot"></span>策略逻辑
+        </button>
+      </nav>
+      <div class="left-nav-footer">
+        <div class="nav-tip">
+          <strong>缓存加速模式</strong>
+          <p>历史日K永久落盘，盘中每10分钟预热热榜，端上二次点击 0ms 秒开。</p>
         </div>
       </div>
-
-      <div class="param-group">
-        <div class="param-group-title">启动周期 &amp; 连板强度</div>
-        <div class="param-item">
-          <div class="param-row">
-            <span>周期天数 × 周期数</span>
-            <span class="num-unit">
-              <input type="number" class="param-num compact" id="num-cycle_days" min="3" max="10" step="1" value="5" />天×
-              <input type="number" class="param-num compact" id="num-max_cycles" min="1" max="4" step="1" value="2" />
-            </span>
-          </div>
-          <div class="dual-range">
-            <input type="range" id="p-cycle_days" min="3" max="10" step="1" value="5" />
-            <input type="range" id="p-max_cycles" min="1" max="4" step="1" value="2" />
-          </div>
-        </div>
-
-        <div class="param-item">
-          <div class="param-row">
-            <span>最低连板数 (备选)</span>
-            <span class="num-unit"><input type="number" class="param-num" id="num-min_consecutive_limit_ups" min="2" max="5" step="1" value="2" />板</span>
-          </div>
-          <input type="range" id="p-min_consecutive_limit_ups" min="2" max="5" step="1" value="2" />
-        </div>
-      </div>
-
-      <div class="param-group">
-        <div class="param-group-title">B点(龙头首阴)条件</div>
-        <div class="param-item">
-          <div class="param-row">
-            <span>买点窗口(相对启动)</span>
-            <span class="num-unit">
-              第<input type="number" class="param-num compact" id="num-buy_window_start" min="2" max="8" step="1" value="4" />–
-              <input type="number" class="param-num compact" id="num-buy_window_end" min="4" max="12" step="1" value="7" />日
-            </span>
-          </div>
-          <div class="dual-range">
-            <input type="range" id="p-buy_window_start" min="2" max="8" step="1" value="4" />
-            <input type="range" id="p-buy_window_end" min="4" max="12" step="1" value="7" />
-          </div>
-        </div>
-
-        <div class="param-item">
-          <div class="param-row">
-            <span>日内最低振幅</span>
-            <span class="num-unit"><input type="number" class="param-num" id="num-min_amplitude_pct" min="1.0" max="20.0" step="0.5" value="4.0" />%</span>
-          </div>
-          <input type="range" id="p-min_amplitude_pct" min="1.0" max="20.0" step="0.5" value="4.0" />
-        </div>
-
-        <div class="param-item">
-          <div class="param-row">
-            <span>B点有效天数(1=仅今日)</span>
-            <span class="num-unit"><input type="number" class="param-num" id="num-buy_signal_valid_days" min="1" max="15" step="1" value="1" />天</span>
-          </div>
-          <input type="range" id="p-buy_signal_valid_days" min="1" max="15" step="1" value="1" />
-        </div>
-
-        <label class="toggle-item">
-          <input type="checkbox" id="p-require_intraday_below_zero" />
-          <span>要求盘中跌破0%轴(非必要)</span>
-        </label>
-
-        <label class="toggle-item">
-          <input type="checkbox" id="p-require_below_zero_close" />
-          <span>严格要求B点0轴下方收盘</span>
-        </label>
-
-        <label class="toggle-item">
-          <input type="checkbox" id="p-exclude_pure_one_word_boards" checked />
-          <span>过滤明牌全程一字连板(如新华传媒)</span>
-        </label>
-
-        <div class="param-item">
-          <div class="param-row">
-            <span>自定义题材/字辈高亮</span>
-            <span class="muted">逗号分隔</span>
-          </div>
-          <input type="text" class="param-text" id="p-custom_keywords" placeholder="如：羊,洋,阳,稀土,算力" maxlength="60" />
-        </div>
-      </div>
-
-      <button class="btn-primary full-width" id="btn-apply-scan">重新扫描选股</button>
     </aside>
 
     <!-- Main Content Area -->
     <main class="main-content">
-      <!-- TAB 1: SCREENER -->
+      <!-- TAB 1: 选股大盘 (2.4 常驻资金情绪 + 2.3 顶置体感参数 + 2.5 整体排版 + 2.2 同页平铺) -->
       <section class="tab-panel active" id="panel-screener">
+
+        <!-- 2.4 常驻首页顶部：原资金情绪红框内全部内容 -->
+        <div class="pinned-sentiment-wrap">
+          <div class="panel-box sentiment-hero">
+            <div class="sentiment-hero-top">
+              <div class="mood-badge-block">
+                <span class="muted">1.1.4.0 此时情绪 (初版综合评分)</span>
+                <div class="mood-score-line">
+                  <strong id="sent-mood-score">--</strong>
+                  <span id="sent-mood-label" class="badge badge-buy">加载中</span>
+                </div>
+              </div>
+              <div class="panel-actions">
+                <span class="muted" id="sent-updated">--</span>
+                <button class="btn-secondary" id="btn-refresh-sentiment">刷新全市场情绪</button>
+              </div>
+            </div>
+
+            <!-- 1.1.4.1 成交对比与涨跌进度条 -->
+            <div class="breadth-box">
+              <div class="breadth-labels">
+                <span class="breadth-down" id="sent-down-lbl">跌 --</span>
+                <span class="muted" id="sent-flat-lbl">平 --</span>
+                <span class="breadth-up" id="sent-up-lbl">涨 --</span>
+              </div>
+              <div class="breadth-bar">
+                <div class="bar-down" id="sent-bar-down" style="width:50%"></div>
+                <div class="bar-flat" id="sent-bar-flat" style="width:2%"></div>
+                <div class="bar-up" id="sent-bar-up" style="width:48%"></div>
+              </div>
+              <div class="turnover-summary">
+                <div>今日两市成交额总计 <strong id="sent-amt-today">--</strong></div>
+                <div>较上一日 <strong id="sent-amt-diff">--</strong></div>
+              </div>
+              <div class="turnover-substats">
+                <span>3日均成交额 <strong id="sent-amt-3d">--</strong></span>
+                <span>5日均成交额 <strong id="sent-amt-5d">--</strong></span>
+                <span>近3日上证涨数 <strong id="sent-up-3d">--</strong></span>
+                <span>近5日上证涨数 <strong id="sent-up-5d">--</strong></span>
+              </div>
+            </div>
+          </div>
+
+          <div class="kpi-strip sent-kpis">
+            <div class="kpi-card">
+              <span class="kpi-label">1.1.4.2 涨跌停对比 (涨停/跌停)</span>
+              <strong class="kpi-value" id="sent-limit-ratio">-- / --</strong>
+            </div>
+            <div class="kpi-card">
+              <span class="kpi-label">1.1.4.3 涨停表现 (昨日涨停溢价)</span>
+              <strong class="kpi-value" id="sent-prev-lu-ret">--</strong>
+            </div>
+            <div class="kpi-card">
+              <span class="kpi-label">1.1.4.3 涨停家数占比 (涨停/总数)</span>
+              <strong class="kpi-value" id="sent-lu-share">--</strong>
+            </div>
+            <div class="kpi-card">
+              <span class="kpi-label">1.1.4.4 大中小盘对比 (大/中/小/上证)</span>
+              <strong class="kpi-value" id="sent-cap-compare" style="font-size:14px;line-height:1.4">--</strong>
+            </div>
+          </div>
+
+          <!-- 1.1.4.6 近3日同比对比 -->
+          <div class="panel-box">
+            <div class="panel-header">
+              <h3>近 3 个交易日同比对比</h3>
+              <span class="muted">系统每日自动沉淀快照，历史未记录日以指数与两市真实成交额补齐</span>
+            </div>
+            <div class="table-wrap compact-table">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>交易日</th>
+                    <th>两市成交额</th>
+                    <th>上证涨跌</th>
+                    <th>涨 / 跌家数</th>
+                    <th>涨停 / 跌停</th>
+                    <th>昨日涨停溢价</th>
+                    <th>涨停占比</th>
+                    <th>大市值(300亿+)</th>
+                    <th>中市值(50-300亿)</th>
+                    <th>小市值(0-50亿)</th>
+                  </tr>
+                </thead>
+                <tbody id="sent-hist3d-tbody">
+                  <tr><td colspan="10" class="empty-cell">加载中...</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <!-- 2.3 & 2.5 & 2.6 顶置 3 栏体感参数调节（含 ? 点击注释） -->
+        <div class="panel-box top-params-panel" id="top-params-panel">
+          <div class="panel-header top-params-header">
+            <div class="top-params-title-row">
+              <h3>体感参数调节</h3>
+              <span class="muted">支持滑块或直接手输 · 点击参数旁 <span class="help-inline-tag">?</span> 查看含义说明</span>
+            </div>
+            <div class="panel-actions">
+              <button type="button" class="btn-ghost" id="btn-toggle-params">收起参数</button>
+              <button type="button" class="btn-ghost" id="btn-reset-params" title="恢复默认参数">重置</button>
+              <button type="button" class="btn-primary compact-btn" id="btn-apply-scan">重新扫描选股</button>
+            </div>
+          </div>
+
+          <div class="top-params-grid" id="top-params-body">
+            <!-- Column 1: 选龙池 & 起点放量 -->
+            <div class="top-param-col">
+              <div class="param-group-title">选龙池 &amp; 起点放量</div>
+
+              <div class="param-item">
+                <div class="param-row">
+                  <span class="param-label">人气排行前 N 名 <button type="button" class="help-btn" data-help="hot_rank_top_n" aria-label="人气排行前 N 名说明">?</button></span>
+                  <span class="num-unit"><input type="number" class="param-num" id="num-hot_rank_top_n" min="5" max="100" step="1" value="30" />名</span>
+                </div>
+                <input type="range" id="p-hot_rank_top_n" min="5" max="100" step="5" value="30" />
+              </div>
+
+              <div class="param-item">
+                <div class="param-row">
+                  <span class="param-label">起点回看交易日 <button type="button" class="help-btn" data-help="origin_lookback_days" aria-label="起点回看交易日说明">?</button></span>
+                  <span class="num-unit"><input type="number" class="param-num" id="num-origin_lookback_days" min="10" max="60" step="1" value="30" />天</span>
+                </div>
+                <input type="range" id="p-origin_lookback_days" min="10" max="60" step="5" value="30" />
+              </div>
+
+              <div class="param-item">
+                <div class="param-row">
+                  <span class="param-label">起点最低量比 <button type="button" class="help-btn" data-help="min_origin_vol_ratio" aria-label="起点最低量比说明">?</button></span>
+                  <span class="num-unit"><input type="number" class="param-num" id="num-min_origin_vol_ratio" min="1.0" max="5.0" step="0.1" value="1.5" />x</span>
+                </div>
+                <input type="range" id="p-min_origin_vol_ratio" min="1.0" max="5.0" step="0.1" value="1.5" />
+              </div>
+
+              <div class="param-item">
+                <div class="param-row">
+                  <span class="param-label">起点最高量比(超放弃) <button type="button" class="help-btn" data-help="max_origin_vol_ratio" aria-label="起点最高量比说明">?</button></span>
+                  <span class="num-unit"><input type="number" class="param-num" id="num-max_origin_vol_ratio" min="1.5" max="8.0" step="0.1" value="3.0" />x</span>
+                </div>
+                <input type="range" id="p-max_origin_vol_ratio" min="1.5" max="8.0" step="0.2" value="3.0" />
+              </div>
+            </div>
+
+            <!-- Column 2: 启动周期 & 连板强度 -->
+            <div class="top-param-col">
+              <div class="param-group-title">启动周期 &amp; 连板强度</div>
+
+              <div class="param-item">
+                <div class="param-row">
+                  <span class="param-label">周期天数 × 周期数 <button type="button" class="help-btn" data-help="cycle_window" aria-label="周期天数与周期数说明">?</button></span>
+                  <span class="num-unit">
+                    <input type="number" class="param-num compact" id="num-cycle_days" min="3" max="10" step="1" value="5" />天×
+                    <input type="number" class="param-num compact" id="num-max_cycles" min="1" max="4" step="1" value="2" />
+                  </span>
+                </div>
+                <div class="dual-range">
+                  <input type="range" id="p-cycle_days" min="3" max="10" step="1" value="5" />
+                  <input type="range" id="p-max_cycles" min="1" max="4" step="1" value="2" />
+                </div>
+              </div>
+
+              <div class="param-item">
+                <div class="param-row">
+                  <span class="param-label">最低连板数 (备选) <button type="button" class="help-btn" data-help="min_consecutive_limit_ups" aria-label="最低连板数说明">?</button></span>
+                  <span class="num-unit"><input type="number" class="param-num" id="num-min_consecutive_limit_ups" min="2" max="5" step="1" value="2" />板</span>
+                </div>
+                <input type="range" id="p-min_consecutive_limit_ups" min="2" max="5" step="1" value="2" />
+              </div>
+
+              <div class="param-item">
+                <div class="param-row">
+                  <span class="param-label">B点有效天数(1=仅今日) <button type="button" class="help-btn" data-help="buy_signal_valid_days" aria-label="B点有效天数说明">?</button></span>
+                  <span class="num-unit"><input type="number" class="param-num" id="num-buy_signal_valid_days" min="1" max="15" step="1" value="1" />天</span>
+                </div>
+                <input type="range" id="p-buy_signal_valid_days" min="1" max="15" step="1" value="1" />
+              </div>
+
+              <div class="param-item">
+                <div class="param-row">
+                  <span class="param-label">自定义题材/字辈高亮 <button type="button" class="help-btn" data-help="custom_keywords" aria-label="自定义题材高亮说明">?</button></span>
+                  <span class="muted">逗号分隔</span>
+                </div>
+                <input type="text" class="param-text" id="p-custom_keywords" placeholder="如：羊,洋,阳,稀土,算力" maxlength="60" />
+              </div>
+            </div>
+
+            <!-- Column 3: B点(龙头首阴)条件 -->
+            <div class="top-param-col">
+              <div class="param-group-title">B点(龙头首阴)条件</div>
+
+              <div class="param-item">
+                <div class="param-row">
+                  <span class="param-label">买点窗口(相对启动) <button type="button" class="help-btn" data-help="buy_window" aria-label="买点窗口说明">?</button></span>
+                  <span class="num-unit">
+                    第<input type="number" class="param-num compact" id="num-buy_window_start" min="2" max="8" step="1" value="4" />–
+                    <input type="number" class="param-num compact" id="num-buy_window_end" min="4" max="12" step="1" value="7" />日
+                  </span>
+                </div>
+                <div class="dual-range">
+                  <input type="range" id="p-buy_window_start" min="2" max="8" step="1" value="4" />
+                  <input type="range" id="p-buy_window_end" min="4" max="12" step="1" value="7" />
+                </div>
+              </div>
+
+              <div class="param-item">
+                <div class="param-row">
+                  <span class="param-label">日内最低振幅 <button type="button" class="help-btn" data-help="min_amplitude_pct" aria-label="日内最低振幅说明">?</button></span>
+                  <span class="num-unit"><input type="number" class="param-num" id="num-min_amplitude_pct" min="1.0" max="20.0" step="0.5" value="4.0" />%</span>
+                </div>
+                <input type="range" id="p-min_amplitude_pct" min="1.0" max="20.0" step="0.5" value="4.0" />
+              </div>
+
+              <div class="toggle-stack">
+                <div class="toggle-row">
+                  <label class="toggle-item">
+                    <input type="checkbox" id="p-require_intraday_below_zero" />
+                    <span>要求盘中跌破0%轴(非必要)</span>
+                  </label>
+                  <button type="button" class="help-btn" data-help="require_intraday_below_zero" aria-label="盘中跌破0%轴说明">?</button>
+                </div>
+
+                <div class="toggle-row">
+                  <label class="toggle-item">
+                    <input type="checkbox" id="p-require_below_zero_close" />
+                    <span>严格要求B点0轴下方收盘</span>
+                  </label>
+                  <button type="button" class="help-btn" data-help="require_below_zero_close" aria-label="0轴下方收盘说明">?</button>
+                </div>
+
+                <div class="toggle-row">
+                  <label class="toggle-item">
+                    <input type="checkbox" id="p-exclude_pure_one_word_boards" checked />
+                    <span>过滤明牌全程一字连板(如新华传媒)</span>
+                  </label>
+                  <button type="button" class="help-btn" data-help="exclude_pure_one_word_boards" aria-label="过滤一字连板说明">?</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Screener KPI Summary Strip (1 group) -->
         <div class="kpi-strip">
           <div class="kpi-card kpi-buy">
             <span class="kpi-label">今日/有效B点 (实时买点)</span>
@@ -188,9 +335,10 @@
           </div>
         </div>
 
+        <!-- 2.2 同页平铺股票列表 + 右侧吸顶详情面板 -->
         <div class="screener-layout">
-          <!-- Stock Signal Table -->
-          <div class="panel-box table-panel">
+          <!-- Stock Signal Table (No inner scrollbar!) -->
+          <div class="panel-box table-panel no-inner-scroll">
             <div class="panel-header">
               <h3>人气龙虎扫描池</h3>
               <div class="filter-pills" id="status-filter-pills">
@@ -201,7 +349,7 @@
                 <button class="pill" data-filter="FILTERED">已过滤</button>
               </div>
             </div>
-            <div class="table-wrap">
+            <div class="table-wrap full-page-table">
               <table class="data-table" id="scan-table">
                 <thead>
                   <tr>
@@ -222,8 +370,8 @@
             </div>
           </div>
 
-          <!-- Interactive K-line + Intraday Chart Inspector -->
-          <div class="panel-box chart-panel">
+          <!-- Interactive K-line + Intraday Chart Inspector (Sticky) -->
+          <div class="panel-box chart-panel sticky-detail">
             <div class="panel-header chart-header">
               <div class="stock-title-block">
                 <h3 id="detail-title">请选择左侧标的查看形态标注</h3>
@@ -267,7 +415,311 @@
         </div>
       </section>
 
-      <!-- TAB 2: BACKTEST & TUNING -->
+      <!-- TAB 2: 资金与监管异动 (2.4 合并三级异动监控 + 主力抢筹/出逃前20) -->
+      <section class="tab-panel" id="panel-anomaly">
+        <div class="kpi-strip">
+          <div class="kpi-card kpi-buy">
+            <span class="kpi-label">龙虎榜异动 / 临近</span>
+            <strong class="kpi-value" id="anom-kpi-lhb">--</strong>
+          </div>
+          <div class="kpi-card kpi-cand">
+            <span class="kpi-label">3日监管异动 / 临近</span>
+            <strong class="kpi-value" id="anom-kpi-reg">--</strong>
+          </div>
+          <div class="kpi-card kpi-strong">
+            <span class="kpi-label">严重异动 / 临近(停牌线)</span>
+            <strong class="kpi-value" id="anom-kpi-sev">--</strong>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">扫描强活跃样本 / 更新时间</span>
+            <strong class="kpi-value" id="anom-kpi-meta" style="font-size:16px">--</strong>
+          </div>
+        </div>
+
+        <div class="panel-box">
+          <div class="panel-header">
+            <div class="sub-tabs" id="anom-subtabs">
+              <button class="pill active" data-anom="lhb">龙虎榜异动 (单日强度)</button>
+              <button class="pill" data-anom="regulatory">监管异动 (3日±20%/±30%)</button>
+              <button class="pill" data-anom="severe">严重异动 (10日4次/+100% / 30日+200%)</button>
+            </div>
+            <div class="panel-actions">
+              <span class="muted">依据《上交所交易规则 2026》+ 深交所/双创口径 · 点击任意行查K线</span>
+              <button class="btn-secondary" id="btn-refresh-anomaly">刷新异动与资金</button>
+            </div>
+          </div>
+          <div class="table-wrap wide-table">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>标的</th>
+                  <th>近15日K线</th>
+                  <th>实时涨幅</th>
+                  <th>1分钟涨速</th>
+                  <th>振幅(H-L)/L</th>
+                  <th>换手</th>
+                  <th>3日涨幅</th>
+                  <th>5日涨幅</th>
+                  <th>10日涨幅</th>
+                  <th>异动状态 &amp; 异动差距</th>
+                  <th>连板</th>
+                  <th>行业</th>
+                  <th>大涨原因</th>
+                  <th>同概念涨停/涨</th>
+                  <th>流通市值</th>
+                  <th>现价</th>
+                  <th>大单净额</th>
+                </tr>
+              </thead>
+              <tbody id="anom-tbody">
+                <tr><td colspan="17" class="empty-cell">切换到此页签自动加载...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- 2.4 合并自资金情绪红框外：1.1.4.5 主力抢筹前 20 / 出逃前 20 -->
+        <div class="panel-box">
+          <div class="panel-header">
+            <h3>1.1.4.5 主力抢筹前 20 / 出逃前 20</h3>
+            <div class="sub-tabs" id="flow-period-tabs">
+              <button class="pill active" data-fperiod="1d">单日主力净流入/出</button>
+              <button class="pill" data-fperiod="5d">多日(5日)累计净流入/出</button>
+            </div>
+          </div>
+          <div class="flow-dual-grid">
+            <div class="flow-col">
+              <h4 class="flow-title text-up">主力抢筹前 20 (净流入)</h4>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>标的</th>
+                      <th>主力净额</th>
+                      <th>涨跌幅</th>
+                      <th>振幅</th>
+                      <th>换手</th>
+                      <th>5日/10日</th>
+                      <th>流通市值</th>
+                      <th>现价</th>
+                    </tr>
+                  </thead>
+                  <tbody id="sent-inflow-tbody">
+                    <tr><td colspan="8" class="empty-cell">加载中...</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+            <div class="flow-col">
+              <h4 class="flow-title text-down">主力出逃前 20 (净流出)</h4>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>标的</th>
+                      <th>主力净额</th>
+                      <th>涨跌幅</th>
+                      <th>振幅</th>
+                      <th>换手</th>
+                      <th>5日/10日</th>
+                      <th>流通市值</th>
+                      <th>现价</th>
+                    </tr>
+                  </thead>
+                  <tbody id="sent-outflow-tbody">
+                    <tr><td colspan="8" class="empty-cell">加载中...</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: 热门题材 & 概念 -->
+      <section class="tab-panel" id="panel-sectors">
+        <div class="sectors-layout">
+          <div class="panel-box" id="sectors-board-box">
+            <div class="panel-header">
+              <div class="sub-tabs" id="sector-type-tabs">
+                <button class="pill active" data-btype="hy2">热门行业 (前28)</button>
+                <button class="pill" data-btype="gn">热门概念 (前28)</button>
+              </div>
+              <div class="panel-actions">
+                <span id="sector-hover-status" class="muted">移入表格自动锁定排名</span>
+                <button class="btn-ghost hidden" id="btn-apply-sector-diff">有排名变化 · 点击刷新</button>
+                <button class="btn-secondary" id="btn-refresh-sectors">立即刷新</button>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table" id="sectors-table">
+                <thead>
+                  <tr>
+                    <th>#</th>
+                    <th>行业/概念</th>
+                    <th>涨幅</th>
+                    <th>涨速</th>
+                    <th>3日涨幅</th>
+                    <th>5日涨幅</th>
+                    <th>昨日涨幅</th>
+                    <th>涨停/涨跌比</th>
+                    <th>主力净流入</th>
+                    <th>领涨股</th>
+                  </tr>
+                </thead>
+                <tbody id="sectors-tbody">
+                  <tr><td colspan="10" class="empty-cell">正在加载热门板块...</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="panel-box">
+            <div class="panel-header">
+              <h3 id="sector-stocks-title">点击左侧任意行业/概念查看成分股</h3>
+              <span class="muted" id="sector-stocks-meta"></span>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>股票名称</th>
+                    <th>实时涨幅</th>
+                    <th>现价</th>
+                    <th>1分钟涨速</th>
+                    <th>大单净额</th>
+                    <th>振幅</th>
+                    <th>换手</th>
+                    <th>流通市值</th>
+                    <th>3日涨幅</th>
+                    <th>5日涨幅</th>
+                    <th>连板</th>
+                    <th>异动状态</th>
+                  </tr>
+                </thead>
+                <tbody id="sector-stocks-tbody">
+                  <tr><td colspan="12" class="empty-cell">点击左侧板块加载成分股明细</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 4: 最近多板 -->
+      <section class="tab-panel" id="panel-multiboard">
+        <div class="panel-box">
+          <div class="panel-header">
+            <div class="bt-control-inline">
+              <h3>1.1.5 最近多板监控</h3>
+              <label class="inline-field">近 <input type="number" id="mb-days" class="param-num compact" min="3" max="10" value="5" /> 日内</label>
+              <label class="inline-field">至少 <input type="number" id="mb-min" class="param-num compact" min="2" max="10" value="3" /> 板</label>
+              <select id="mb-mode" class="compact-select">
+                <option value="limit_up" selected>按各板块真实涨停板 (主板/双创/北交所)</option>
+                <option value="pct_996">统一按收盘涨幅 &gt; 9.96%</option>
+              </select>
+            </div>
+            <div class="panel-actions">
+              <span class="muted" id="mb-meta">--</span>
+              <button class="btn-primary" id="btn-refresh-mb">扫描多板股</button>
+            </div>
+          </div>
+          <div class="table-wrap wide-table">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>标的</th>
+                  <th>近15日K线</th>
+                  <th>多板统计</th>
+                  <th>实时涨幅</th>
+                  <th>1分钟涨速</th>
+                  <th>振幅</th>
+                  <th>换手</th>
+                  <th>3日涨幅</th>
+                  <th>5日涨幅</th>
+                  <th>10日涨幅</th>
+                  <th>20日涨幅</th>
+                  <th>是否连板</th>
+                  <th>行业</th>
+                  <th>大涨原因</th>
+                  <th>同概念涨停/涨</th>
+                  <th>异动类型</th>
+                  <th>流通市值</th>
+                  <th>现价</th>
+                  <th>大单净额</th>
+                </tr>
+              </thead>
+              <tbody id="mb-tbody">
+                <tr><td colspan="19" class="empty-cell">切换到此页签自动加载...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 5: 买点预警 -->
+      <section class="tab-panel" id="panel-alerts">
+        <div class="panel-box alert-note-box">
+          <strong class="text-amber">1.1.6 购买提醒引擎说明：</strong>
+          <span id="alert-cage-note" class="muted">同花顺短线精灵「突破价格笼子」秒级逐笔流暂为占位（待接入券商/国内逐笔行情源）；下方已支持自定义「预设买点条件」并可开启定时自动巡检提醒。</span>
+        </div>
+
+        <div class="panel-box">
+          <div class="panel-header">
+            <h3>新增 / 编辑预设买点条件 (本地持久化保存)</h3>
+            <div class="panel-actions">
+              <label class="toggle-item">
+                <input type="checkbox" id="alert-autopoll" />
+                <span>每 30 秒自动巡检提醒</span>
+              </label>
+              <button class="btn-primary" id="btn-eval-alerts">立即扫描买点</button>
+            </div>
+          </div>
+          <form class="alert-form" id="alert-rule-form">
+            <label>规则名称<input type="text" id="ar-name" value="强势股低开低换手低吸" maxlength="30" /></label>
+            <label>涨幅下限(%)<input type="number" id="ar-min-pct" step="0.5" value="-5" /></label>
+            <label>涨幅上限(%)<input type="number" id="ar-max-pct" step="0.5" value="3" /></label>
+            <label>换手上限(%)<input type="number" id="ar-max-tr" step="0.5" value="15" /></label>
+            <label>最低振幅(%)<input type="number" id="ar-min-amp" step="0.5" value="5" /></label>
+            <label>龙头行业涨幅≥(%)<input type="number" id="ar-min-sec" step="0.5" value="1.5" /></label>
+            <label>流通市值≤(亿)<input type="number" id="ar-max-mcap" step="10" value="300" /></label>
+            <button type="submit" class="btn-secondary">添加规则</button>
+          </form>
+          <div id="alert-rules-list" class="rules-chip-list"></div>
+        </div>
+
+        <div class="panel-box">
+          <div class="panel-header">
+            <h3>当前命中预设买点标的</h3>
+            <span class="muted" id="alert-eval-meta">--</span>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>命中规则</th>
+                  <th>标的</th>
+                  <th>现价</th>
+                  <th>实时涨幅</th>
+                  <th>1分钟涨速</th>
+                  <th>振幅</th>
+                  <th>换手</th>
+                  <th>5日涨幅</th>
+                  <th>流通市值</th>
+                  <th>大单净额</th>
+                  <th>行业热度</th>
+                  <th>命中说明</th>
+                </tr>
+              </thead>
+              <tbody id="alert-hits-tbody">
+                <tr><td colspan="12" class="empty-cell">点击「立即扫描买点」查看命中标的</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 6: 历史回测 -->
       <section class="tab-panel" id="panel-backtest">
         <div class="panel-box bt-controls-bar">
           <div class="bt-control">
@@ -405,398 +857,7 @@
         </div>
       </section>
 
-      <!-- TAB: 1.1.2 异动监控 -->
-      <section class="tab-panel" id="panel-anomaly">
-        <div class="kpi-strip">
-          <div class="kpi-card kpi-buy">
-            <span class="kpi-label">龙虎榜异动 / 临近</span>
-            <strong class="kpi-value" id="anom-kpi-lhb">--</strong>
-          </div>
-          <div class="kpi-card kpi-cand">
-            <span class="kpi-label">3日监管异动 / 临近</span>
-            <strong class="kpi-value" id="anom-kpi-reg">--</strong>
-          </div>
-          <div class="kpi-card kpi-strong">
-            <span class="kpi-label">严重异动 / 临近(停牌线)</span>
-            <strong class="kpi-value" id="anom-kpi-sev">--</strong>
-          </div>
-          <div class="kpi-card">
-            <span class="kpi-label">扫描强活跃样本 / 更新时间</span>
-            <strong class="kpi-value" id="anom-kpi-meta" style="font-size:16px">--</strong>
-          </div>
-        </div>
-
-        <div class="panel-box">
-          <div class="panel-header">
-            <div class="sub-tabs" id="anom-subtabs">
-              <button class="pill active" data-anom="lhb">龙虎榜异动 (单日强度)</button>
-              <button class="pill" data-anom="regulatory">监管异动 (3日±20%/±30%)</button>
-              <button class="pill" data-anom="severe">严重异动 (10日4次/+100% / 30日+200%)</button>
-            </div>
-            <div class="panel-actions">
-              <span class="muted">依据《上交所交易规则 2026》+ 深交所/双创口径 · 点击任意行查K线</span>
-              <button class="btn-secondary" id="btn-refresh-anomaly">刷新异动</button>
-            </div>
-          </div>
-          <div class="table-wrap wide-table">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th>标的</th>
-                  <th>近15日K线</th>
-                  <th>实时涨幅</th>
-                  <th>1分钟涨速</th>
-                  <th>振幅(H-L)/L</th>
-                  <th>换手</th>
-                  <th>3日涨幅</th>
-                  <th>5日涨幅</th>
-                  <th>10日涨幅</th>
-                  <th>异动状态 &amp; 异动差距</th>
-                  <th>连板</th>
-                  <th>行业</th>
-                  <th>大涨原因</th>
-                  <th>同概念涨停/涨</th>
-                  <th>流通市值</th>
-                  <th>现价</th>
-                  <th>大单净额</th>
-                </tr>
-              </thead>
-              <tbody id="anom-tbody">
-                <tr><td colspan="17" class="empty-cell">切换到此页签自动加载...</td></tr>
-              </tbody>
-            </table>
-          </div>
-        </div>
-      </section>
-
-      <!-- TAB: 1.1.3 热门题材 & 概念 -->
-      <section class="tab-panel" id="panel-sectors">
-        <div class="sectors-layout">
-          <div class="panel-box" id="sectors-board-box">
-            <div class="panel-header">
-              <div class="sub-tabs" id="sector-type-tabs">
-                <button class="pill active" data-btype="hy2">热门行业 (前28)</button>
-                <button class="pill" data-btype="gn">热门概念 (前28)</button>
-              </div>
-              <div class="panel-actions">
-                <span id="sector-hover-status" class="muted">移入表格自动锁定排名</span>
-                <button class="btn-ghost hidden" id="btn-apply-sector-diff">有排名变化 · 点击刷新</button>
-                <button class="btn-secondary" id="btn-refresh-sectors">立即刷新</button>
-              </div>
-            </div>
-            <div class="table-wrap">
-              <table class="data-table" id="sectors-table">
-                <thead>
-                  <tr>
-                    <th>#</th>
-                    <th>行业/概念</th>
-                    <th>涨幅</th>
-                    <th>涨速</th>
-                    <th>3日涨幅</th>
-                    <th>5日涨幅</th>
-                    <th>昨日涨幅</th>
-                    <th>涨停/涨跌比</th>
-                    <th>主力净流入</th>
-                    <th>领涨股</th>
-                  </tr>
-                </thead>
-                <tbody id="sectors-tbody">
-                  <tr><td colspan="10" class="empty-cell">正在加载热门板块...</td></tr>
-                </tbody>
-              </table>
-            </div>
-          </div>
-
-          <div class="panel-box">
-            <div class="panel-header">
-              <h3 id="sector-stocks-title">点击左侧任意行业/概念查看成分股</h3>
-              <span class="muted" id="sector-stocks-meta"></span>
-            </div>
-            <div class="table-wrap">
-              <table class="data-table">
-                <thead>
-                  <tr>
-                    <th>股票名称</th>
-                    <th>实时涨幅</th>
-                    <th>现价</th>
-                    <th>1分钟涨速</th>
-                    <th>大单净额</th>
-                    <th>振幅</th>
-                    <th>换手</th>
-                    <th>流通市值</th>
-                    <th>3日涨幅</th>
-                    <th>5日涨幅</th>
-                    <th>连板</th>
-                    <th>异动状态</th>
-                  </tr>
-                </thead>
-                <tbody id="sector-stocks-tbody">
-                  <tr><td colspan="12" class="empty-cell">点击左侧板块加载成分股明细</td></tr>
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <!-- TAB: 1.1.4 资金情绪 -->
-      <section class="tab-panel" id="panel-sentiment">
-        <div class="panel-box sentiment-hero">
-          <div class="sentiment-hero-top">
-            <div class="mood-badge-block">
-              <span class="muted">1.1.4.0 此时情绪 (初版综合评分)</span>
-              <div class="mood-score-line">
-                <strong id="sent-mood-score">--</strong>
-                <span id="sent-mood-label" class="badge badge-buy">加载中</span>
-              </div>
-            </div>
-            <div class="panel-actions">
-              <span class="muted" id="sent-updated">--</span>
-              <button class="btn-secondary" id="btn-refresh-sentiment">刷新全市场情绪</button>
-            </div>
-          </div>
-
-          <!-- 1.1.4.1 成交对比与涨跌进度条（复刻截图样式） -->
-          <div class="breadth-box">
-            <div class="breadth-labels">
-              <span class="breadth-down" id="sent-down-lbl">跌 --</span>
-              <span class="muted" id="sent-flat-lbl">平 --</span>
-              <span class="breadth-up" id="sent-up-lbl">涨 --</span>
-            </div>
-            <div class="breadth-bar">
-              <div class="bar-down" id="sent-bar-down" style="width:50%"></div>
-              <div class="bar-flat" id="sent-bar-flat" style="width:2%"></div>
-              <div class="bar-up" id="sent-bar-up" style="width:48%"></div>
-            </div>
-            <div class="turnover-summary">
-              <div>今日两市成交额总计 <strong id="sent-amt-today">--</strong></div>
-              <div>较上一日 <strong id="sent-amt-diff">--</strong></div>
-            </div>
-            <div class="turnover-substats">
-              <span>3日均成交额 <strong id="sent-amt-3d">--</strong></span>
-              <span>5日均成交额 <strong id="sent-amt-5d">--</strong></span>
-              <span>近3日上证涨数 <strong id="sent-up-3d">--</strong></span>
-              <span>近5日上证涨数 <strong id="sent-up-5d">--</strong></span>
-            </div>
-          </div>
-        </div>
-
-        <div class="kpi-strip sent-kpis">
-          <div class="kpi-card">
-            <span class="kpi-label">1.1.4.2 涨跌停对比 (涨停/跌停)</span>
-            <strong class="kpi-value" id="sent-limit-ratio">-- / --</strong>
-          </div>
-          <div class="kpi-card">
-            <span class="kpi-label">1.1.4.3 涨停表现 (昨日涨停溢价)</span>
-            <strong class="kpi-value" id="sent-prev-lu-ret">--</strong>
-          </div>
-          <div class="kpi-card">
-            <span class="kpi-label">1.1.4.3 涨停家数占比 (涨停/总数)</span>
-            <strong class="kpi-value" id="sent-lu-share">--</strong>
-          </div>
-          <div class="kpi-card">
-            <span class="kpi-label">1.1.4.4 大中小盘对比 (大/中/小/上证)</span>
-            <strong class="kpi-value" id="sent-cap-compare" style="font-size:15px;line-height:1.4">--</strong>
-          </div>
-        </div>
-
-        <!-- 1.1.4.6 近3日同比对比 -->
-        <div class="panel-box">
-          <div class="panel-header">
-            <h3>近 3 个交易日同比对比</h3>
-            <span class="muted">系统每日自动沉淀快照，历史未记录日以指数与两市真实成交额补齐</span>
-          </div>
-          <div class="table-wrap">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th>交易日</th>
-                  <th>两市成交额</th>
-                  <th>上证涨跌</th>
-                  <th>涨 / 跌家数</th>
-                  <th>涨停 / 跌停</th>
-                  <th>昨日涨停溢价</th>
-                  <th>涨停占比</th>
-                  <th>大市值(300亿+)</th>
-                  <th>中市值(50-300亿)</th>
-                  <th>小市值(0-50亿)</th>
-                </tr>
-              </thead>
-              <tbody id="sent-hist3d-tbody">
-                <tr><td colspan="10" class="empty-cell">加载中...</td></tr>
-              </tbody>
-            </table>
-          </div>
-        </div>
-
-        <!-- 1.1.4.5 抢筹前20 / 出逃前20 -->
-        <div class="panel-box">
-          <div class="panel-header">
-            <h3>1.1.4.5 主力抢筹前 20 / 出逃前 20</h3>
-            <div class="sub-tabs" id="flow-period-tabs">
-              <button class="pill active" data-fperiod="1d">单日主力净流入/出</button>
-              <button class="pill" data-fperiod="5d">多日(5日)累计净流入/出</button>
-            </div>
-          </div>
-          <div class="flow-dual-grid">
-            <div class="flow-col">
-              <h4 class="flow-title text-up">主力抢筹前 20 (净流入)</h4>
-              <div class="table-wrap">
-                <table class="data-table">
-                  <thead>
-                    <tr>
-                      <th>标的</th>
-                      <th>主力净额</th>
-                      <th>涨跌幅</th>
-                      <th>振幅</th>
-                      <th>换手</th>
-                      <th>5日/10日</th>
-                      <th>流通市值</th>
-                      <th>现价</th>
-                    </tr>
-                  </thead>
-                  <tbody id="sent-inflow-tbody"></tbody>
-                </table>
-              </div>
-            </div>
-            <div class="flow-col">
-              <h4 class="flow-title text-down">主力出逃前 20 (净流出)</h4>
-              <div class="table-wrap">
-                <table class="data-table">
-                  <thead>
-                    <tr>
-                      <th>标的</th>
-                      <th>主力净额</th>
-                      <th>涨跌幅</th>
-                      <th>振幅</th>
-                      <th>换手</th>
-                      <th>5日/10日</th>
-                      <th>流通市值</th>
-                      <th>现价</th>
-                    </tr>
-                  </thead>
-                  <tbody id="sent-outflow-tbody"></tbody>
-                </table>
-              </div>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <!-- TAB: 1.1.5 最近多板 -->
-      <section class="tab-panel" id="panel-multiboard">
-        <div class="panel-box">
-          <div class="panel-header">
-            <div class="bt-control-inline">
-              <h3>1.1.5 最近多板监控</h3>
-              <label class="inline-field">近 <input type="number" id="mb-days" class="param-num compact" min="3" max="10" value="5" /> 日内</label>
-              <label class="inline-field">至少 <input type="number" id="mb-min" class="param-num compact" min="2" max="10" value="3" /> 板</label>
-              <select id="mb-mode" class="compact-select">
-                <option value="limit_up" selected>按各板块真实涨停板 (主板/双创/北交所)</option>
-                <option value="pct_996">统一按收盘涨幅 &gt; 9.96%</option>
-              </select>
-            </div>
-            <div class="panel-actions">
-              <span class="muted" id="mb-meta">--</span>
-              <button class="btn-primary" id="btn-refresh-mb">扫描多板股</button>
-            </div>
-          </div>
-          <div class="table-wrap wide-table">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th>标的</th>
-                  <th>近15日K线</th>
-                  <th>多板统计</th>
-                  <th>实时涨幅</th>
-                  <th>1分钟涨速</th>
-                  <th>振幅</th>
-                  <th>换手</th>
-                  <th>3日涨幅</th>
-                  <th>5日涨幅</th>
-                  <th>10日涨幅</th>
-                  <th>20日涨幅</th>
-                  <th>是否连板</th>
-                  <th>行业</th>
-                  <th>大涨原因</th>
-                  <th>同概念涨停/涨</th>
-                  <th>异动类型</th>
-                  <th>流通市值</th>
-                  <th>现价</th>
-                  <th>大单净额</th>
-                </tr>
-              </thead>
-              <tbody id="mb-tbody">
-                <tr><td colspan="19" class="empty-cell">切换到此页签自动加载...</td></tr>
-              </tbody>
-            </table>
-          </div>
-        </div>
-      </section>
-
-      <!-- TAB: 1.1.6 买点预警 -->
-      <section class="tab-panel" id="panel-alerts">
-        <div class="panel-box alert-note-box">
-          <strong class="text-amber">1.1.6 购买提醒引擎说明：</strong>
-          <span id="alert-cage-note" class="muted">同花顺短线精灵「突破价格笼子」秒级逐笔流暂为占位（待接入券商/国内逐笔行情源）；下方已支持自定义「预设买点条件」并可开启定时自动巡检提醒。</span>
-        </div>
-
-        <div class="panel-box">
-          <div class="panel-header">
-            <h3>新增 / 编辑预设买点条件 (本地持久化保存)</h3>
-            <div class="panel-actions">
-              <label class="toggle-item">
-                <input type="checkbox" id="alert-autopoll" />
-                <span>每 30 秒自动巡检提醒</span>
-              </label>
-              <button class="btn-primary" id="btn-eval-alerts">立即扫描买点</button>
-            </div>
-          </div>
-          <form class="alert-form" id="alert-rule-form">
-            <label>规则名称<input type="text" id="ar-name" value="强势股低开低换手低吸" maxlength="30" /></label>
-            <label>涨幅下限(%)<input type="number" id="ar-min-pct" step="0.5" value="-5" /></label>
-            <label>涨幅上限(%)<input type="number" id="ar-max-pct" step="0.5" value="3" /></label>
-            <label>换手上限(%)<input type="number" id="ar-max-tr" step="0.5" value="15" /></label>
-            <label>最低振幅(%)<input type="number" id="ar-min-amp" step="0.5" value="5" /></label>
-            <label>龙头行业涨幅≥(%)<input type="number" id="ar-min-sec" step="0.5" value="1.5" /></label>
-            <label>流通市值≤(亿)<input type="number" id="ar-max-mcap" step="10" value="300" /></label>
-            <button type="submit" class="btn-secondary">添加规则</button>
-          </form>
-          <div id="alert-rules-list" class="rules-chip-list"></div>
-        </div>
-
-        <div class="panel-box">
-          <div class="panel-header">
-            <h3>当前命中预设买点标的</h3>
-            <span class="muted" id="alert-eval-meta">--</span>
-          </div>
-          <div class="table-wrap">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th>命中规则</th>
-                  <th>标的</th>
-                  <th>现价</th>
-                  <th>实时涨幅</th>
-                  <th>1分钟涨速</th>
-                  <th>振幅</th>
-                  <th>换手</th>
-                  <th>5日涨幅</th>
-                  <th>流通市值</th>
-                  <th>大单净额</th>
-                  <th>行业热度</th>
-                  <th>命中说明</th>
-                </tr>
-              </thead>
-              <tbody id="alert-hits-tbody">
-                <tr><td colspan="12" class="empty-cell">点击「立即扫描买点」查看命中标的</td></tr>
-              </tbody>
-            </table>
-          </div>
-        </div>
-      </section>
-
-      <!-- TAB: STRATEGY SPEC -->
+      <!-- TAB 7: 策略逻辑 -->
       <section class="tab-panel" id="panel-spec">
         <div class="spec-grid">
           <article class="panel-box spec-card">
@@ -805,20 +866,21 @@
           </article>
 
           <article class="panel-box spec-card">
-            <h3>2. 三级异动监控规则 (上交所 2026 修订)</h3>
+            <h3>2. 资金与监管异动规则 (上交所 2026 修订)</h3>
             <ul>
               <li><strong>龙虎榜异动</strong>：日偏离 ±7%（双创 ±15%）、日振幅 (H-L)/L ≥15%、日换手 ≥20%（科创 ≥30%）。</li>
               <li><strong>3日监管异动</strong>：主板 3 日累计偏离 ±20%（ST ±12%，双创 ±30%），或 3 日均换手 ÷ 前 5 日均换手 ≥30 倍且累计 ≥20%，公布次日重算。</li>
               <li><strong>严重异动</strong>：10 日内 4 次（双创 3 次）同向监管异动，或 10 日累计偏离 +100%/-50%，或 30 日累计偏离 +200%/-70%。</li>
+              <li><strong>主力抢筹/出逃前 20</strong>：与异动监控合并展示，支持单日与 5 日累计主力净流入/出排行切换。</li>
             </ul>
           </article>
 
           <article class="panel-box spec-card">
-            <h3>3. 热门题材、最近多板与资金情绪</h3>
+            <h3>3. 三级缓存与加速架构</h3>
             <ul>
-              <li><strong>热门题材前 28</strong>：实时按涨幅排序，鼠标移入自动锁定防止跳动，移出刷新并高亮排名变化，点击即可展开成分股。</li>
-              <li><strong>资金情绪</strong>：全市场涨跌家数、两市成交额与放缩量（含 3/5 日均值与涨数）、涨跌停对比、昨日涨停溢价 + 涨停占比双口径、大中小盘对比与主力抢筹/出逃前 20。</li>
-              <li><strong>最近多板</strong>：扫描近 5 日内 ≥3 板强势股，联动展示异动状态与微缩 K 线。</li>
+              <li><strong>历史日K落盘 (SQLite)</strong>：昨日及之前已收盘日 K 永久存储在服务器本地，跨日仅需叠加当日实时行情，不再重复拉取历史。</li>
+              <li><strong>后台温和预热</strong>：盘中每 10 分钟后台预拉取热榜日K、分时与 F10；盘后自动锁定当日数据不再重复请求。</li>
+              <li><strong>浏览器端上缓存</strong>：已查看个股在当前 10 分钟窗口内缓存于前端内存，二次点击 0ms 秒开。</li>
             </ul>
           </article>
 
@@ -834,7 +896,16 @@
     </main>
   </div>
 
-  <script src="/static/app.js?v=7"></script>
-  <script src="/static/modules.js?v=7"></script>
+  <!-- 2.6 Floating Parameter Help Popover -->
+  <div id="param-help-popover" class="help-popover hidden" role="dialog" aria-live="polite">
+    <div class="help-popover-head">
+      <strong id="help-popover-title">参数说明</strong>
+      <button type="button" class="help-popover-close" id="help-popover-close" aria-label="关闭说明">×</button>
+    </div>
+    <p id="help-popover-body" class="help-popover-body"></p>
+  </div>
+
+  <script src="/static/app.js?v=8"></script>
+  <script src="/static/modules.js?v=8"></script>
 </body>
 </html>
