@@ -1019,14 +1019,7 @@ input[type="range"] {
   color: var(--text-primary);
 }
 
-/* Full-width workspace mode when viewing wide data tabs */
-.workspace.no-sidebar {
-  grid-template-columns: 1fr;
-}
-
-.workspace.no-sidebar .sidebar {
-  display: none;
-}
+/* Navigation overflow safety */
 
 .nav-tabs {
   overflow-x: auto;

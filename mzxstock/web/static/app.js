@@ -990,7 +990,6 @@ function renderEquityCurve(points) {
    ============================================================ */
 function initEvents() {
   // Tabs
-  const workspaceEl = document.querySelector(".workspace");
   document.querySelectorAll(".nav-tab").forEach((btn) => {
     btn.addEventListener("click", () => {
       document.querySelectorAll(".nav-tab").forEach((b) => b.classList.remove("active"));
@@ -998,10 +997,7 @@ function initEvents() {
       btn.classList.add("active");
       const tab = btn.dataset.tab;
       $(`panel-${tab}`).classList.add("active");
-      if (workspaceEl) {
-        const showSidebar = tab === "screener" || tab === "backtest";
-        workspaceEl.classList.toggle("no-sidebar", !showSidebar);
-      }
+      window.scrollTo(0, 0);
       if (tab === "backtest" && !state.lastBacktest) {
         runBacktest(false);
       } else if (tab === "backtest" && state.lastBacktest) {
