@@ -318,12 +318,19 @@
     $("sent-bar-flat").style.width = `${Math.max(1, (b.flat_count / tot) * 100)}%`;
     $("sent-bar-up").style.width = `${(b.up_count / tot) * 100}%`;
 
-    // Turnover
+    // Turnover (沪深两市: intraday projected full-day vs yesterday; post-close actual full-day vs yesterday)
     const t = d.turnover;
-    $("sent-amt-today").textContent = `${t.today_yi.toFixed(0)}亿`;
+    if (t.is_intraday && t.projected_yi) {
+      $("sent-amt-today").textContent = `${t.today_yi.toFixed(0)}亿 (预计全天 ${t.projected_yi.toFixed(0)}亿)`;
+    } else {
+      $("sent-amt-today").textContent = `${t.today_yi.toFixed(0)}亿`;
+    }
     const diffCls = t.diff_yi >= 0 ? "text-up" : "text-down";
-    const diffWord = t.diff_yi >= 0 ? "放量" : "缩量";
-    $("sent-amt-diff").innerHTML = `<span class="${diffCls}">${diffWord} ${t.diff_yi >= 0 ? "+" : ""}${t.diff_yi.toFixed(0)}亿</span>`;
+    const diffWord = (t.is_intraday ? "预计" : "") + (t.diff_yi >= 0 ? "放量" : "缩量");
+    const pctStr = t.diff_pct !== undefined && t.diff_pct !== null
+      ? ` (${t.diff_pct >= 0 ? "+" : ""}${Number(t.diff_pct).toFixed(1)}%)`
+      : "";
+    $("sent-amt-diff").innerHTML = `<span class="${diffCls}">${diffWord} ${t.diff_yi >= 0 ? "+" : ""}${t.diff_yi.toFixed(0)}亿${pctStr}</span>`;
     $("sent-amt-3d").textContent = `${t.avg_3d_yi.toFixed(0)}亿`;
     $("sent-amt-5d").textContent = `${t.avg_5d_yi.toFixed(0)}亿`;
     $("sent-up-3d").textContent = `${t.up_days_3d} / 3 天`;

@@ -266,3 +266,39 @@ def test_kline_history_store_and_cache_status(tmp_path):
     assert 'data-tab="sentiment"' not in html
 
 
+def test_intraday_turnover_progress_curve():
+    """Intraday turnover progress should estimate U-shaped volume share during trading and return 1.0 after close."""
+    from datetime import datetime, timedelta, timezone
+    from mzxstock.data.tencent_provider import TencentProvider
+
+    cst = timezone(timedelta(hours=8))
+    # 2026-12-03 is a Thursday
+    is_intra, prog = TencentProvider._compute_intraday_turnover_progress(
+        "2026-12-03", datetime(2026, 12, 3, 10, 0, 0, tzinfo=cst)
+    )
+    assert is_intra is True
+    assert abs(prog - 0.24) < 1e-4
+
+    # Lunch break (12:00) -> 60% of daily turnover
+    is_intra_noon, prog_noon = TencentProvider._compute_intraday_turnover_progress(
+        "2026-12-03", datetime(2026, 12, 3, 12, 0, 0, tzinfo=cst)
+    )
+    assert is_intra_noon is True
+    assert abs(prog_noon - 0.60) < 1e-4
+
+    # After 15:00 close -> actual full day (not intraday)
+    is_intra_close, prog_close = TencentProvider._compute_intraday_turnover_progress(
+        "2026-12-03", datetime(2026, 12, 3, 15, 5, 0, tzinfo=cst)
+    )
+    assert is_intra_close is False
+    assert prog_close == 1.0
+
+    # Prior trading day -> not intraday
+    is_intra_prev, prog_prev = TencentProvider._compute_intraday_turnover_progress(
+        "2026-12-02", datetime(2026, 12, 3, 10, 30, 0, tzinfo=cst)
+    )
+    assert is_intra_prev is False
+    assert prog_prev == 1.0
+
+
+

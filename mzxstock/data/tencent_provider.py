@@ -1059,11 +1059,60 @@ class TencentProvider:
             self._write_cache(cache_key, normalized)
         return normalized
 
+    @staticmethod
+    def _compute_intraday_turnover_progress(
+        trade_date: str, now_cst: Optional[datetime] = None
+    ) -> tuple[bool, float]:
+        """
+        Return (is_intraday, cumulative_volume_share) using A-share's empirical
+        U-shaped intraday turnover curve (morning 09:30-11:30 ~60%, afternoon 13:00-15:00 ~40%).
+        Returns (False, 1.0) once market closes (>=15:00 CST) or for prior dates.
+        """
+        now = now_cst or datetime.now(_CST)
+        if now.weekday() >= 5 or trade_date != now.strftime("%Y-%m-%d"):
+            return False, 1.0
+        hhmm = now.hour * 100 + now.minute
+        if hhmm < 930 or hhmm >= 1500:
+            return False, 1.0
+
+        if hhmm <= 1130:
+            elapsed = (now.hour - 9) * 60 + (now.minute - 30)
+        elif hhmm < 1300:
+            elapsed = 120
+        else:
+            elapsed = 120 + (now.hour - 13) * 60 + now.minute
+        m = max(5, min(240, elapsed))
+
+        # Empirical A-share cumulative turnover checkpoints: (elapsed_trading_min, share)
+        curve = (
+            (0, 0.00),
+            (15, 0.14),
+            (30, 0.24),
+            (60, 0.38),
+            (90, 0.50),
+            (120, 0.60),
+            (150, 0.69),
+            (180, 0.78),
+            (210, 0.87),
+            (240, 1.00),
+        )
+        for i in range(1, len(curve)):
+            m0, p0 = curve[i - 1]
+            m1, p1 = curve[i]
+            if m <= m1:
+                ratio = (m - m0) / max(1, (m1 - m0))
+                return True, round(p0 + (p1 - p0) * ratio, 4)
+        return True, 1.0
+
     def get_sentiment_summary(self, force: bool = False) -> dict:
-        """Compute full-market sentiment (1.1.4): breadth, turnover, limit stats, cap tiers, capital flow, 3d history."""
+        """Compute full-market sentiment (1.1.4): breadth, 2-market turnover (SH+SZ), limit stats, cap tiers, capital flow, 3d history."""
         if not force:
             cached = self._read_cache("sentiment_summary")
-            if isinstance(cached, dict) and cached.get("date"):
+            if (
+                isinstance(cached, dict)
+                and cached.get("date")
+                and cached.get("turnover", {}).get("market_scope") == "沪深两市"
+            ):
                 return dict(cached)
         snapshot = self.get_market_snapshot()
         sh_df = self.get_index_kline("sh000001", days=10)
@@ -1116,7 +1165,7 @@ class TencentProvider:
             if prev_lu_rets:
                 prev_lu_avg_pct = round(sum(prev_lu_rets) / len(prev_lu_rets), 2)
 
-        # 2. Two-market turnover (SH + SZ) & 3d/5d trend
+        # 2. Two-market turnover (沪深两市: SH + SZ) & intraday projection vs previous day
         daily_5d = []
         if not sh_df.empty and not sz_df.empty:
             sz_map = {str(r["date"]): float(r["amount_yi"]) for _, r in sz_df.iterrows()}
@@ -1134,9 +1183,23 @@ class TencentProvider:
 
         today_amt = daily_5d[-1]["turnover_yi"] if daily_5d else 0.0
         prev_amt = daily_5d[-2]["turnover_yi"] if len(daily_5d) >= 2 else today_amt
-        diff_amt = round(today_amt - prev_amt, 1)
-        last3 = daily_5d[-3:] if len(daily_5d) >= 3 else daily_5d
-        last5 = daily_5d[-5:] if len(daily_5d) >= 5 else daily_5d
+        is_intraday, progress = self._compute_intraday_turnover_progress(trade_date)
+        if is_intraday and progress > 0:
+            projected_amt = round(today_amt / progress, 1)
+            diff_amt = round(projected_amt - prev_amt, 1)
+            same_time_diff_amt = round(today_amt - prev_amt * progress, 1)
+        else:
+            projected_amt = today_amt
+            diff_amt = round(today_amt - prev_amt, 1)
+            same_time_diff_amt = diff_amt
+        diff_pct = round((diff_amt / prev_amt) * 100.0, 1) if prev_amt > 0 else 0.0
+
+        # Use projected full-day turnover for today during trading hours so 3d/5d averages aren't depressed intraday
+        daily_for_avg = [dict(x) for x in daily_5d]
+        if is_intraday and daily_for_avg:
+            daily_for_avg[-1]["turnover_yi"] = projected_amt
+        last3 = daily_for_avg[-3:] if len(daily_for_avg) >= 3 else daily_for_avg
+        last5 = daily_for_avg[-5:] if len(daily_for_avg) >= 5 else daily_for_avg
         avg_3d_amt = round(sum(x["turnover_yi"] for x in last3) / max(1, len(last3)), 1)
         avg_5d_amt = round(sum(x["turnover_yi"] for x in last5) / max(1, len(last5)), 1)
         up_days_3d = sum(1 for x in last3 if x["sh_pct"] > 0)
@@ -1192,12 +1255,14 @@ class TencentProvider:
         except Exception:
             pass
 
-        # Build 3-day comparison list (combine persisted full history + index turnover fallback for prior days)
+        # Build 3-day comparison list (always align turnover_yi to latest 沪深两市 index sum)
+        raw_last3 = daily_5d[-3:] if len(daily_5d) >= 3 else daily_5d
         history_3d = []
-        for d_item in reversed(last3):
+        for d_item in reversed(raw_last3):
             d = d_item["date"]
             if d in history:
                 rec = dict(history[d])
+                rec["turnover_yi"] = d_item["turnover_yi"]
                 rec.pop("lu_symbols", None)
                 history_3d.append(rec)
             else:
@@ -1252,9 +1317,15 @@ class TencentProvider:
                 "total_count": total_cnt,
             },
             "turnover": {
+                "market_scope": "沪深两市",
+                "is_intraday": is_intraday,
+                "progress_pct": round(progress * 100.0, 1),
                 "today_yi": today_amt,
+                "projected_yi": projected_amt,
                 "prev_yi": prev_amt,
                 "diff_yi": diff_amt,
+                "same_time_diff_yi": same_time_diff_amt,
+                "diff_pct": diff_pct,
                 "avg_3d_yi": avg_3d_amt,
                 "avg_5d_yi": avg_5d_amt,
                 "up_days_3d": up_days_3d,
