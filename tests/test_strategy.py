@@ -375,6 +375,110 @@ def test_lookup_prev_minute_curve():
     assert TencentProvider._lookup_curve_at_hhmm({}, "1130") is None
 
 
+def test_v2_regime_2x2_quadrants():
+    """compute_market_regime classifies all four 股/金 2x2 quadrants accurately."""
+    from mzxstock.accumulator.regime import compute_market_regime
+
+    # ++: broad up + volume expanding + net inflow
+    r_pp = compute_market_regime(
+        {
+            "date": "2026-12-07",
+            "breadth": {"up_count": 4000, "down_count": 1200},
+            "turnover": {"is_intraday": False, "today_yi": 22000, "avg_5d_yi": 18000, "diff_yi": 3000, "diff_pct": 15.8, "up_days_5d": 4},
+            "capital_flow": {"inflow_top20": [{"main_net_inflow_yi": 150.0}], "outflow_top20": [{"main_net_inflow_yi": -30.0}]},
+        },
+        window_days=5,
+    )
+    assert r_pp["quadrant"] == "++"
+
+    # -+: broad down (分歧) + volume expanding (金流入) -> 龙头首阴温床
+    r_mp = compute_market_regime(
+        {
+            "date": "2026-12-07",
+            "breadth": {"up_count": 1500, "down_count": 3800},
+            "turnover": {"is_intraday": False, "today_yi": 21500, "avg_5d_yi": 18000, "diff_yi": 2500, "diff_pct": 13.0, "up_days_5d": 1},
+            "capital_flow": {"inflow_top20": [{"main_net_inflow_yi": 100.0}], "outflow_top20": [{"main_net_inflow_yi": -40.0}]},
+        },
+        window_days=5,
+    )
+    assert r_mp["quadrant"] == "-+"
+
+    # +-: broad up + shrinking volume (缩量轮动)
+    r_pm = compute_market_regime(
+        {
+            "date": "2026-12-07",
+            "breadth": {"up_count": 3800, "down_count": 1400},
+            "turnover": {"is_intraday": False, "today_yi": 13000, "avg_5d_yi": 18000, "diff_yi": -3500, "diff_pct": -21.0, "up_days_5d": 4},
+            "capital_flow": {"inflow_top20": [{"main_net_inflow_yi": 20.0}], "outflow_top20": [{"main_net_inflow_yi": -120.0}]},
+        },
+        window_days=5,
+    )
+    assert r_pm["quadrant"] == "+-"
+
+    # --: broad down + shrinking volume (退潮冰点)
+    r_mm = compute_market_regime(
+        {
+            "date": "2026-12-07",
+            "breadth": {"up_count": 1100, "down_count": 4200},
+            "turnover": {"is_intraday": False, "today_yi": 12500, "avg_3d_yi": 18000, "diff_yi": -4000, "diff_pct": -24.0, "up_days_3d": 0},
+            "capital_flow": {"inflow_top20": [{"main_net_inflow_yi": 10.0}], "outflow_top20": [{"main_net_inflow_yi": -180.0}]},
+        },
+        window_days=3,
+    )
+    assert r_mm["quadrant"] == "--"
+
+
+def test_v2_accumulator_and_hub_endpoint(tmp_path):
+    """Sprint 1 AccumulatorStore and POST /api/v2/hub work end-to-end without affecting homepage."""
+    from mzxstock.accumulator.store import AccumulatorStore
+
+    store = AccumulatorStore(tmp_path / "v2_acc.db")
+    store.log_daily_regime(
+        {
+            "date": "2026-12-07",
+            "window_days": 5,
+            "stock_sign": "-",
+            "capital_sign": "+",
+            "quadrant": "-+",
+            "stock_score": -24.5,
+            "capital_score": 31.2,
+            "metrics": {"up_ratio_pct": 38.0},
+        }
+    )
+    saved = store.log_daily_pool(
+        "2026-12-07",
+        "-+",
+        [
+            {"symbol": "600611", "strategy_id": "01_first_yin", "tier": "BUYABLE", "score": 88.5, "highest_risk": "NONE"},
+        ],
+    )
+    assert saved == 1
+    st = store.get_stats()
+    assert st["regime_days"] == 1
+    assert st["pool_snapshots"] == 1
+
+    client = TestClient(app)
+    r = client.post("/api/v2/hub", json={"source": "sample", "regime_days": 5})
+    assert r.status_code == 200
+    data = r.json()
+    assert len(data["strategies"]) == 9
+    assert sum(1 for s in data["strategies"] if s["enabled"]) == 1
+    assert data["strategies"][0]["strategy_id"] == "01_first_yin"
+    assert data["counts"]["BUYABLE"] >= 1
+    assert data["counts"]["TOTAL"] == 12
+    # Every candidate has computed 3-color price levels
+    first_buy = data["tiers"]["BUYABLE"][0]
+    assert first_buy["price_levels"]["red_max"] > 0
+    assert first_buy["price_levels"]["green_max"] > first_buy["price_levels"]["red_max"]
+
+    # Check independent v2 tab present in HTML without removing screener
+    html = client.get("/").text
+    assert 'id="tab-v2hub"' in html
+    assert 'id="panel-v2hub"' in html
+    assert 'id="panel-screener"' in html
+
+
+
 
 
 

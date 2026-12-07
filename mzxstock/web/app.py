@@ -19,11 +19,13 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from mzxstock.accumulator import AccumulatorStore, compute_market_regime
 from mzxstock.backtest.engine import run_backtest, run_param_grid
 from mzxstock.config import BacktestParams, StrategyParams
 from mzxstock.data.akshare_provider import AKShareProvider
 from mzxstock.data.sample_data import SampleDataProvider
 from mzxstock.data.tencent_provider import TencentProvider
+from mzxstock.strategies import get_active_plugins, list_strategy_slots
 from mzxstock.strategy.anomaly import (
     detect_recent_multi_board,
     evaluate_stock_anomaly,
@@ -38,6 +40,7 @@ BOARD_CODE_RE = re.compile(r"^pt\d{6,14}$")
 _sample_provider = SampleDataProvider()
 _tencent_provider = TencentProvider()
 _akshare_provider = AKShareProvider()
+_accumulator_store = AccumulatorStore(_tencent_provider.cache_dir / "v2_accumulator.db")
 
 _prewarm_stop = threading.Event()
 
@@ -801,4 +804,120 @@ def api_alerts_evaluate(req: AlertsEvaluateRequest):
         "total": len(matches),
         "items": matches[:40],
     }
+
+
+# ============================================================
+# V2 SPRINT 1: 策略中枢 (独立页 · ①龙头首阴三层池 + 股/金 2x2 象限 + X3买前风控)
+# ============================================================
+class V2HubRequest(BaseModel):
+    source: Literal["sample", "live"] = "live"
+    regime_days: Literal[3, 5] = 5
+    strategy: StrategyParams = Field(default_factory=StrategyParams)
+
+
+@app.post("/api/v2/hub")
+def api_v2_hub(req: V2HubRequest):
+    pool, actual_source, notice = _load_dataset_pool(req.source, req.strategy.hot_rank_top_n)
+
+    ths_meta: dict[str, dict] = {}
+    benchmarks: dict[str, object] = {}
+    sentiment_data: Optional[dict] = None
+    hot_sectors_top: list[dict] = []
+    hot_sector_names: set[str] = set()
+
+    if actual_source == "live":
+        ths_meta = _tencent_provider.get_ths_hot_meta_map()
+        benchmarks = _load_benchmarks()
+        try:
+            sentiment_data = _tencent_provider.get_sentiment_summary()
+        except Exception:
+            sentiment_data = None
+        try:
+            hy_top = _tencent_provider.get_sector_rank("hy2", count=10)
+            gn_top = _tencent_provider.get_sector_rank("gn", count=10)
+            for s in hy_top[:8]:
+                if s.get("pct_chg", 0) >= 1.5 or s.get("main_net_inflow_yi", 0) >= 5.0:
+                    hot_sector_names.add(s["name"])
+            for s in gn_top[:8]:
+                if s.get("pct_chg", 0) >= 2.0 or s.get("main_net_inflow_yi", 0) >= 5.0:
+                    hot_sector_names.add(s["name"])
+            hot_sectors_top = hy_top[:6]
+        except Exception:
+            hot_sectors_top = []
+    else:
+        hot_sector_names = {"水产/玄学", "算力/AI", "消费电子"}
+
+    regime = compute_market_regime(sentiment_data, window_days=req.regime_days)
+
+    plugins = get_active_plugins()
+    candidates: list[dict] = []
+    for symbol, name, sector, hot_rank, df in pool:
+        _, bcode = get_board_and_benchmark(symbol, name)
+        bench_df = benchmarks.get(bcode) if actual_source == "live" else None
+        t_info = ths_meta.get(symbol)
+        for plugin in plugins:
+            cand = plugin.evaluate(
+                df,
+                symbol=symbol,
+                name=name,
+                params=req.strategy,
+                sector=sector,
+                hot_rank=hot_rank,
+                ths_info=t_info,
+                bench_df=bench_df,  # type: ignore[arg-type]
+                hot_sector_names=hot_sector_names,
+            )
+            if cand is not None:
+                candidates.append(cand.model_dump())
+
+    tier_order = {"BUYABLE": 0, "OPTIONAL": 1, "WATCH": 2}
+    candidates.sort(
+        key=lambda c: (
+            tier_order.get(c["tier"], 9),
+            -float(c.get("score") or 0.0),
+            c.get("hot_rank") or 999,
+        )
+    )
+
+    tiers: dict[str, list[dict]] = {"BUYABLE": [], "OPTIONAL": [], "WATCH": []}
+    high_risk_cnt = 0
+    for c in candidates:
+        tiers.setdefault(c["tier"], []).append(c)
+        if c.get("highest_risk") == "HIGH":
+            high_risk_cnt += 1
+
+    # Persist daily regime & X1 tiered pool snapshot into v2 SQLite accumulator (live mode)
+    trade_date = regime.get("date") or (candidates[0]["latest_date"] if candidates else "")
+    if actual_source == "live" and trade_date:
+        try:
+            _accumulator_store.log_daily_regime(regime)
+            _accumulator_store.log_daily_pool(trade_date, regime["quadrant"], candidates)
+        except Exception:
+            pass
+
+    hot_source = (
+        "同花顺实时热榜"
+        if any(str(c.get("sector", "")).startswith("同花顺") for c in candidates)
+        else ("内置样本" if actual_source == "sample" else "腾讯资金热榜(兜底)")
+    )
+
+    return {
+        "updated_at": time.strftime("%H:%M:%S"),
+        "source": actual_source,
+        "hot_source": hot_source,
+        "notice": notice,
+        "regime": regime,
+        "strategies": list_strategy_slots(),
+        "hot_sectors_top": hot_sectors_top,
+        "counts": {
+            "BUYABLE": len(tiers["BUYABLE"]),
+            "OPTIONAL": len(tiers["OPTIONAL"]),
+            "WATCH": len(tiers["WATCH"]),
+            "HIGH_RISK": high_risk_cnt,
+            "TOTAL": len(candidates),
+        },
+        "tiers": tiers,
+        "accumulator_stats": _accumulator_store.get_stats(),
+    }
+
 

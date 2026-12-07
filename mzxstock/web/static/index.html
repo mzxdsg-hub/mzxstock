@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>mzxstock · 选股大盘与短线量化终端</title>
   <meta name="description" content="跟随资金与情绪的A股选股大盘、三级异动监控、资金抢筹与历史回测终端" />
-  <link rel="stylesheet" href="/static/styles.css?v=12" />
+  <link rel="stylesheet" href="/static/styles.css?v=13" />
 </head>
 <body>
   <header class="topbar">
@@ -41,6 +41,9 @@
       <nav class="nav-tabs vertical" role="tablist">
         <button class="nav-tab active" data-tab="screener" id="tab-screener">
           <span class="nav-dot"></span>选股大盘
+        </button>
+        <button class="nav-tab" data-tab="v2hub" id="tab-v2hub">
+          <span class="nav-dot"></span>策略中枢 <span class="nav-v2-pill">v2</span>
         </button>
         <button class="nav-tab" data-tab="anomaly" id="tab-anomaly">
           <span class="nav-dot"></span>资金与监管异动
@@ -897,6 +900,129 @@
           </article>
         </div>
       </section>
+
+      <!-- TAB 8 (INDEPENDENT V2): 策略中枢 (Sprint 1: ①龙头首阴三层池 + 股/金 2x2 象限 + X3买前风险) -->
+      <section class="tab-panel" id="panel-v2hub">
+        <div class="panel-box v2-header-bar">
+          <div class="v2-header-left">
+            <div class="top-params-title-row">
+              <h3>策略中枢 <span class="badge badge-buy">v2 · Sprint 1</span></h3>
+              <span class="muted">先以「① 龙头首阴」单战法打穿全链路 · 独立验证页（不影响原选股大盘）</span>
+            </div>
+            <div class="muted" id="v2-meta-info">切换到此页签自动加载...</div>
+          </div>
+          <div class="panel-actions">
+            <div class="sub-tabs" id="v2-regime-days-tabs">
+              <button class="pill" data-rdays="3">3日象限</button>
+              <button class="pill active" data-rdays="5">5日象限</button>
+            </div>
+            <button class="btn-primary compact-btn" id="btn-refresh-v2hub">刷新策略中枢</button>
+          </div>
+        </div>
+
+        <!-- Top Dual Grid: 股/金 2x2 Regime Matrix + 9 Strategy Slots -->
+        <div class="v2-top-grid">
+          <div class="panel-box v2-regime-card">
+            <div class="panel-header">
+              <div class="top-params-title-row">
+                <h3>「股 / 金」2×2 市场象限</h3>
+                <span class="badge badge-watch" id="v2-regime-badge">计算中...</span>
+              </div>
+              <span class="muted">红绿波动 × 资金冷热</span>
+            </div>
+
+            <div class="v2-regime-body">
+              <div class="v2-matrix-wrap">
+                <div class="v2-matrix-axis-top">
+                  <span></span>
+                  <span>金流入 (+)</span>
+                  <span>金流出 (-)</span>
+                </div>
+                <div class="v2-matrix-row">
+                  <span class="v2-axis-left">股多红 (+)</span>
+                  <div class="v2-q-cell" data-quad="++">
+                    <strong>++ 主升进攻</strong>
+                    <span>多红 · 流入</span>
+                  </div>
+                  <div class="v2-q-cell" data-quad="+-">
+                    <strong>+- 缩量轮动</strong>
+                    <span>多红 · 流出</span>
+                  </div>
+                </div>
+                <div class="v2-matrix-row">
+                  <span class="v2-axis-left">股多绿 (-)</span>
+                  <div class="v2-q-cell" data-quad="-+">
+                    <strong>-+ 分歧承接</strong>
+                    <span>多绿 · 流入</span>
+                  </div>
+                  <div class="v2-q-cell" data-quad="--">
+                    <strong>-- 退潮冰点</strong>
+                    <span>多绿 · 流出</span>
+                  </div>
+                </div>
+              </div>
+
+              <div class="v2-regime-metrics">
+                <div class="v2-metric-item">
+                  <span class="v2-metric-lbl">股 · 红绿波动</span>
+                  <div id="v2-stock-metric" class="v2-metric-val">--</div>
+                </div>
+                <div class="v2-metric-item">
+                  <span class="v2-metric-lbl">金 · 资金冷热</span>
+                  <div id="v2-capital-metric" class="v2-metric-val">--</div>
+                </div>
+                <p class="v2-regime-note" id="v2-regime-note">仅展示与积累打标，暂不拦截 X1/X2 选股</p>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel-box v2-slots-card">
+            <div class="panel-header">
+              <h3>X1 选股模型 · 9 大战法插件槽位</h3>
+              <span class="muted">首期 ① 龙头首阴运行中 · ②~⑨ 后续热插拔补齐</span>
+            </div>
+            <div class="v2-slots-grid" id="v2-strategy-slots"></div>
+            <div class="v2-roadmap-strip">
+              <span class="badge badge-cand">Sprint 1 已上线</span>
+              <span class="muted">三层常驻池 + 股/金打标 + X3买前风控 · 下一步 Sprint 2：盘中5秒三色弹窗 &amp; 资金猛拉留痕 + Webhook</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- 4 KPI Cards + Tier Filter -->
+        <div class="kpi-strip">
+          <div class="kpi-card kpi-strong">
+            <span class="kpi-label">① 可买（核心池）</span>
+            <strong class="kpi-value" id="v2-kpi-buyable">0</strong>
+          </div>
+          <div class="kpi-card kpi-buy">
+            <span class="kpi-label">② 可选（行业共振/临近）</span>
+            <strong class="kpi-value" id="v2-kpi-optional">0</strong>
+          </div>
+          <div class="kpi-card kpi-cand">
+            <span class="kpi-label">③ 观察（跟踪/过滤）</span>
+            <strong class="kpi-value" id="v2-kpi-watch">0</strong>
+          </div>
+          <div class="kpi-card kpi-filtered">
+            <span class="kpi-label">X3 高风险标示</span>
+            <strong class="kpi-value" id="v2-kpi-risk">0</strong>
+          </div>
+        </div>
+
+        <div class="v2-filter-row">
+          <div class="sub-tabs" id="v2-tier-filter-pills">
+            <button class="pill active" data-v2tier="ALL">全部三层</button>
+            <button class="pill" data-v2tier="BUYABLE">仅看 ① 可买</button>
+            <button class="pill" data-v2tier="OPTIONAL">仅看 ② 可选</button>
+            <button class="pill" data-v2tier="WATCH">仅看 ③ 观察</button>
+          </div>
+          <span class="muted">点击任意标的直接跳转 K 线与分时复盘 · 策略参数自动同步「选股大盘」当前设置</span>
+        </div>
+
+        <div id="v2-tiers-container" class="v2-tiers-stack">
+          <div class="panel-box"><div class="empty-cell">切换到「策略中枢 (v2)」自动加载...</div></div>
+        </div>
+      </section>
     </main>
   </div>
 
@@ -909,7 +1035,8 @@
     <p id="help-popover-body" class="help-popover-body"></p>
   </div>
 
-  <script src="/static/app.js?v=12"></script>
-  <script src="/static/modules.js?v=12"></script>
+  <script src="/static/app.js?v=13"></script>
+  <script src="/static/modules.js?v=13"></script>
+  <script src="/static/v2hub.js?v=13"></script>
 </body>
 </html>
