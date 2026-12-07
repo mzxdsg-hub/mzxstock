@@ -301,4 +301,67 @@ def test_intraday_turnover_progress_curve():
     assert prog_prev == 1.0
 
 
+def test_ths_hot_list_primary_and_fallback(tmp_path, monkeypatch):
+    """get_hot_stocks uses THS hot list as primary (filtering ST/N/C) and falls back to Tencent on error."""
+    from mzxstock.data.tencent_provider import TencentProvider
+
+    p = TencentProvider(cache_dir=tmp_path)
+
+    sample_ths = [
+        {
+            "symbol": "600839",
+            "name": "四川长虹",
+            "order": 1,
+            "rate": 1167590.0,
+            "hot_rank_chg": 0,
+            "popularity_tag": "持续上榜",
+            "concept_tags": ["华为欧拉", "财税数字化"],
+            "analyse_title": "华为欧拉+算力",
+            "analyse": "详细说明",
+        },
+        {
+            "symbol": "000001",
+            "name": "*ST测试",
+            "order": 2,
+            "rate": 900000.0,
+            "hot_rank_chg": 0,
+            "popularity_tag": "3天3板",
+            "concept_tags": [],
+            "analyse_title": "",
+            "analyse": "",
+        },
+        {
+            "symbol": "000536",
+            "name": "华映科技",
+            "order": 3,
+            "rate": 594618.0,
+            "hot_rank_chg": 2,
+            "popularity_tag": "4天4板",
+            "concept_tags": ["华为概念", "福建自贸区"],
+            "analyse_title": "显示面板+华为概念",
+            "analyse": "详细说明",
+        },
+    ]
+    monkeypatch.setattr(p, "get_ths_hot_list", lambda list_type="hour": sample_ths)
+    hot = p.get_hot_stocks(top_n=10)
+    assert [h.symbol for h in hot] == ["600839", "000536"]
+    assert hot[0].hot_rank == 1
+    assert "同花顺热榜·持续上榜" == hot[0].sector
+    assert hot[1].hot_rank == 3
+    assert hot[1].note == "显示面板+华为概念"
+
+    # Fallback check when THS raises
+    p2 = TencentProvider(cache_dir=tmp_path / "fb")
+    monkeypatch.setattr(p2, "get_ths_hot_list", lambda list_type="hour": (_ for _ in ()).throw(RuntimeError("blocked")))
+    monkeypatch.setattr(
+        p2,
+        "_fetch_board_rank",
+        lambda sort_type, count: [{"code": "sh600410", "name": "华胜天成"}] if sort_type == "priceRatio" else [{"code": "sz002261", "name": "拓维信息"}],
+    )
+    fb = p2.get_hot_stocks(top_n=5)
+    assert [h.symbol for h in fb] == ["600410", "002261"]
+    assert fb[0].sector.startswith("腾讯·")
+
+
+
 

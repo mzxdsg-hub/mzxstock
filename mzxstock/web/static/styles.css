@@ -1529,6 +1529,43 @@ tr.rank-changed {
   align-self: start;
 }
 
+/* THS Hot Reason & Attribution Styling */
+.ths-reason-mini {
+  display: block;
+  max-width: 195px;
+  font-size: 11px;
+  color: #fbbf24;
+  opacity: 0.9;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.profile-reason-row {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+  padding: 5px 8px;
+  background: rgba(245, 158, 11, 0.08);
+  border: 1px solid rgba(245, 158, 11, 0.25);
+  border-radius: 5px;
+}
+
+.profile-reason-text {
+  color: #fde68a;
+  font-weight: 500;
+}
+
+.reason-cell {
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #fde68a;
+}
+
 @media (max-width: 1280px) {
   .top-params-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));

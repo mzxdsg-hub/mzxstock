@@ -55,14 +55,17 @@ class TencentProvider:
         self.session = requests.Session()
         self.session.headers.update(self.HEADERS)
 
-    def _gentle_get(self, url: str, timeout: int = 8) -> requests.Response:
+    def _gentle_get(
+        self, url: str, timeout: int = 8, extra_headers: Optional[dict] = None
+    ) -> requests.Response:
         """Rate-limited GET so outbound traffic stays polite (~4-5 req/s max)."""
         with self._rate_lock:
             wait = self.min_interval - (time.monotonic() - self._last_req_ts)
             if wait > 0:
                 time.sleep(wait)
             self._last_req_ts = time.monotonic()
-        r = requests.get(url, headers=self.HEADERS, timeout=timeout)
+        headers = {**self.HEADERS, **extra_headers} if extra_headers else self.HEADERS
+        r = requests.get(url, headers=headers, timeout=timeout)
         r.raise_for_status()
         return r
 
@@ -179,16 +182,136 @@ class TencentProvider:
             raise RuntimeError(f"Tencent rank error ({sort_type}): {data.get('msg')}")
         return data.get("data", {}).get("rank_list", [])
 
+    def get_ths_hot_list(self, list_type: str = "hour") -> list[dict]:
+        """
+        Fetch authentic 同花顺实时热股榜 (Top 100) in a single polite request,
+        including rank, popularity score, popularity_tag (e.g. 4天4板), concept_tags,
+        and surge attribution (analyse_title / analyse).
+        """
+        lt = "day" if list_type == "day" else "hour"
+        cache_key = f"ths_hot_list_{lt}"
+        cached = self._read_cache(cache_key)
+        if isinstance(cached, list) and cached:
+            return cached
+
+        url = (
+            "https://dq.10jqka.com.cn/fuyao/hot_list_data/out/hot_list/v1/stock"
+            f"?stock_type=a&type={lt}&list_type=normal"
+        )
+        r = self._gentle_get(
+            url,
+            timeout=8,
+            extra_headers={"Referer": "https://eq.10jqka.com.cn/"},
+        )
+        payload = r.json()
+        if payload.get("status_code") != 0:
+            raise RuntimeError(f"同花顺热榜返回异常: {payload.get('status_msg')}")
+        raw_list = payload.get("data", {}).get("stock_list") or []
+        parsed: list[dict] = []
+        for idx, item in enumerate(raw_list, start=1):
+            code = self._clean_symbol(str(item.get("code") or ""))
+            name = str(item.get("name") or "").strip()
+            if not code or not name:
+                continue
+            tag_obj = item.get("tag") if isinstance(item.get("tag"), dict) else {}
+            concepts = [
+                str(c).strip()
+                for c in (tag_obj.get("concept_tag") or [])
+                if str(c).strip()
+            ]
+            pop_tag = str(tag_obj.get("popularity_tag") or "").strip()
+            reason_title = str(item.get("analyse_title") or "").strip()
+            reason_detail = str(item.get("analyse") or "").strip()
+            # Strip trailing boilerplate disclaimer from detail if present
+            if "（免责声明：" in reason_detail:
+                reason_detail = reason_detail.split("（免责声明：", 1)[0].strip()
+            try:
+                rate_val = float(item.get("rate") or 0.0)
+            except Exception:
+                rate_val = 0.0
+            try:
+                order_val = int(item.get("order") or idx)
+            except Exception:
+                order_val = idx
+            try:
+                chg_val = int(item.get("hot_rank_chg") or 0)
+            except Exception:
+                chg_val = 0
+            parsed.append(
+                {
+                    "symbol": code,
+                    "name": name,
+                    "order": order_val,
+                    "rate": rate_val,
+                    "hot_rank_chg": chg_val,
+                    "popularity_tag": pop_tag,
+                    "concept_tags": concepts,
+                    "analyse_title": reason_title,
+                    "analyse": reason_detail,
+                }
+            )
+        if parsed:
+            self._write_cache(cache_key, parsed)
+        return parsed
+
+    def get_ths_hot_meta_map(self) -> dict[str, dict]:
+        """Return {symbol: ths_hot_item} lookup map without raising on upstream errors."""
+        try:
+            return {it["symbol"]: it for it in self.get_ths_hot_list("hour")}
+        except Exception:
+            return {}
+
     def get_hot_stocks(self, top_n: int = 30) -> list[HotStockInfo]:
         """
-        Build live A-share hot pool by combining Tencent's top gainers/limit-up leaders
-        (priceRatio) and top money-flow/turnover stocks (turnover).
+        Build live A-share hot pool:
+        1) Primary: 同花顺实时热股榜 (authentic retail/short-term popularity rank + tags + reason)
+        2) Fallback: Tencent dual-rank (涨幅领涨 + 资金热榜) if THS is unreachable
         """
-        cache_key = f"hot_pool_{top_n}"
+        cache_key = f"hot_pool_ths_v1_{top_n}"
         cached = self._read_cache(cache_key)
         if isinstance(cached, list) and cached:
             return [HotStockInfo(**item) for item in cached[:top_n]]
 
+        # 1. Primary: 同花顺实时热榜 (hour)
+        try:
+            ths_list = self.get_ths_hot_list("hour")
+            merged_ths: list[HotStockInfo] = []
+            seen_ths: set[str] = set()
+            for item in ths_list:
+                code = item["symbol"]
+                name = item["name"]
+                if not code or code in seen_ths:
+                    continue
+                if "ST" in name.upper() or name.startswith(("N", "C")):
+                    continue
+                seen_ths.add(code)
+                pop_tag = item.get("popularity_tag") or ""
+                concepts = item.get("concept_tags") or []
+                reason_title = item.get("analyse_title") or ""
+                if pop_tag:
+                    sec_label = f"同花顺热榜·{pop_tag}"
+                elif concepts:
+                    sec_label = f"同花顺热榜·{'/'.join(concepts[:2])}"
+                else:
+                    sec_label = "同花顺热榜"
+                merged_ths.append(
+                    HotStockInfo(
+                        symbol=code,
+                        name=name,
+                        sector=sec_label,
+                        hot_rank=int(item.get("order") or (len(merged_ths) + 1)),
+                        note=reason_title or " / ".join(concepts[:3]),
+                    )
+                )
+                if len(merged_ths) >= top_n:
+                    break
+            if merged_ths:
+                self._write_cache(cache_key, [s.__dict__ for s in merged_ths])
+                return merged_ths
+        except Exception:
+            pass
+
+        # 2. Automatic fallback: Tencent top gainers + top turnover
         half = max(10, top_n // 2 + 5)
         gainers = self._fetch_board_rank("priceRatio", half)
         turnover = self._fetch_board_rank("turnover", half)
@@ -196,7 +319,6 @@ class TencentProvider:
         merged: list[HotStockInfo] = []
         seen: set[str] = set()
 
-        # Interleave strong gainers & high-turnover leaders (exclude BJ if desired? keep all A-shares, prioritize non-ST)
         combined = []
         for i in range(max(len(gainers), len(turnover))):
             if i < len(gainers):
@@ -228,7 +350,7 @@ class TencentProvider:
                 break
 
         if not merged:
-            raise RuntimeError("腾讯财经实时榜单返回为空")
+            raise RuntimeError("实时人气榜单返回为空")
 
         self._write_cache(cache_key, [s.__dict__ for s in merged])
         return merged

@@ -136,7 +136,7 @@
             <td>${statusTag} <span class="text-amber">${escHtml(gapStr)}</span></td>
             <td>${consecStr}</td>
             <td class="muted">${escHtml(x.industry)}</td>
-            <td class="muted">${escHtml(x.reason_placeholder)}</td>
+            <td class="${x.reason_placeholder && x.reason_placeholder !== "待接入归因" ? "reason-cell" : "muted"}" title="${escHtml(x.reason_placeholder)}">${escHtml(x.reason_placeholder)}</td>
             <td class="muted">${escHtml(x.same_concept_lu)} / ${escHtml(x.same_concept_up)}</td>
             <td>${x.float_mcap > 0 ? x.float_mcap.toFixed(1) + "亿" : "--"}</td>
             <td>${x.close.toFixed(2)}</td>
@@ -449,7 +449,7 @@
           <td>${fmtPct(x.pct_20d)}</td>
           <td>${x.is_consecutive ? `<span class="text-up">${x.consecutive_days}连板</span>` : '<span class="muted">断板</span>'}</td>
           <td class="muted">${escHtml(x.industry)}</td>
-          <td class="muted">${escHtml(x.reason_placeholder)}</td>
+          <td class="${x.reason_placeholder && x.reason_placeholder !== "待接入归因" ? "reason-cell" : "muted"}" title="${escHtml(x.reason_placeholder)}">${escHtml(x.reason_placeholder)}</td>
           <td class="muted">${escHtml(x.same_concept_lu)} / ${escHtml(x.same_concept_up)}</td>
           <td><span class="badge ${x.anomaly_level.includes("SEVERE") ? "badge-strong" : x.anomaly_level !== "NONE" ? "badge-buy" : "badge-watch"}">${escHtml(x.anomaly_label)}</span></td>
           <td>${x.float_mcap > 0 ? x.float_mcap.toFixed(1) + "亿" : "--"}</td>

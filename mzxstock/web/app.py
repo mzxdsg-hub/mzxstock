@@ -228,6 +228,7 @@ def api_cache_status():
 @app.post("/api/scan")
 def api_scan(req: ScanRequest):
     pool, actual_source, notice = _load_dataset_pool(req.source, req.strategy.hot_rank_top_n)
+    ths_meta = _tencent_provider.get_ths_hot_meta_map() if actual_source == "live" else {}
     items = []
     counts = {
         "BUY_SIGNAL": 0,
@@ -247,7 +248,17 @@ def api_scan(req: ScanRequest):
             hot_rank=hot_rank,
         )
         counts[res.status] = counts.get(res.status, 0) + 1
-        items.append(res.model_dump())
+        row_dict = res.model_dump()
+        t_info = ths_meta.get(symbol)
+        if t_info:
+            row_dict["ths_popularity_tag"] = t_info.get("popularity_tag") or ""
+            row_dict["ths_reason"] = t_info.get("analyse_title") or ""
+            row_dict["ths_concepts"] = t_info.get("concept_tags") or []
+        else:
+            row_dict["ths_popularity_tag"] = ""
+            row_dict["ths_reason"] = ""
+            row_dict["ths_concepts"] = []
+        items.append(row_dict)
 
     order = {
         "BUY_SIGNAL": 0,
@@ -264,8 +275,14 @@ def api_scan(req: ScanRequest):
             x.get("hot_rank") or 999,
         )
     )
+    hot_source = (
+        "同花顺实时热榜"
+        if any(str(it.get("sector", "")).startswith("同花顺") for it in items)
+        else ("内置样本" if actual_source == "sample" else "腾讯资金热榜(兜底)")
+    )
     return {
         "source": actual_source,
+        "hot_source": hot_source,
         "requested_source": req.source,
         "notice": notice,
         "total": len(items),
@@ -372,6 +389,17 @@ def api_stock_detail(symbol: str, req: StockDetailRequest):
             profile = f_prof.result()
             bench_df = f_bench.result()
 
+        # Enrich profile with 同花顺实时热榜 rank, popularity tag, and surge reason (0 extra requests when cached)
+        ths_info = _tencent_provider.get_ths_hot_meta_map().get(code)
+        if ths_info:
+            profile = dict(profile)
+            profile["ths_rank"] = ths_info.get("order")
+            profile["ths_popularity_tag"] = ths_info.get("popularity_tag") or ""
+            profile["ths_reason"] = ths_info.get("analyse_title") or ""
+            profile["ths_analyse"] = ths_info.get("analyse") or ""
+            if not profile.get("concepts") and ths_info.get("concept_tags"):
+                profile["concepts"] = list(ths_info["concept_tags"])
+
     bars = []
     for idx, row in enriched.iterrows():
         tr = float(row["turnover_rate"]) if "turnover_rate" in enriched.columns and row["turnover_rate"] == row["turnover_rate"] else 0.0
@@ -465,6 +493,7 @@ def api_anomalies(limit: int = 36):
                 cands_map[item["symbol"]] = item
 
     benchmarks = _load_benchmarks()
+    ths_meta = _tencent_provider.get_ths_hot_meta_map()
     evaluated: list[dict] = []
 
     def _eval_one(item: dict) -> Optional[dict]:
@@ -476,6 +505,12 @@ def api_anomalies(limit: int = 36):
             _, bcode = get_board_and_benchmark(sym, item["name"])
             rep = evaluate_stock_anomaly(kdf, benchmarks.get(bcode), symbol=sym, name=item["name"])
             spark = [round(float(x), 2) for x in kdf["close"].tail(15).tolist()]
+            t_info = ths_meta.get(sym) or {}
+            ths_reason = (
+                t_info.get("analyse_title")
+                or ("+".join(t_info.get("concept_tags") or []) if t_info.get("concept_tags") else "")
+                or "待接入归因"
+            )
             return {
                 "symbol": sym,
                 "name": item["name"],
@@ -494,7 +529,7 @@ def api_anomalies(limit: int = 36):
                 "is_consecutive": rep.is_consecutive_lu,
                 "consecutive_days": rep.consecutive_lu_days,
                 "industry": "--",
-                "reason_placeholder": "待接入归因",
+                "reason_placeholder": ths_reason,
                 "same_concept_lu": "--",
                 "same_concept_up": "--",
                 "highest_level": rep.highest_level,
@@ -606,6 +641,7 @@ def api_multi_board(
     # Top ~35 stocks by 5-day return cover all realistic candidates for >=3 boards in 5 days
     candidates = sorted(snapshot, key=lambda x: x["pct_5d"], reverse=True)[:35]
     benchmarks = _load_benchmarks()
+    ths_meta = _tencent_provider.get_ths_hot_meta_map()
     hits: list[dict] = []
 
     def _check_one(item: dict) -> Optional[dict]:
@@ -624,6 +660,12 @@ def api_multi_board(
                 return None
             _, bcode = get_board_and_benchmark(sym, item["name"])
             anom = evaluate_stock_anomaly(kdf, benchmarks.get(bcode), symbol=sym, name=item["name"])
+            t_info = ths_meta.get(sym) or {}
+            ths_reason = (
+                t_info.get("analyse_title")
+                or ("+".join(t_info.get("concept_tags") or []) if t_info.get("concept_tags") else "")
+                or "待接入归因"
+            )
             return {
                 "symbol": sym,
                 "name": item["name"],
@@ -644,7 +686,7 @@ def api_multi_board(
                 "pct_20d": mb["pct_20d"],
                 "sparkline": mb["sparkline"],
                 "industry": "--",
-                "reason_placeholder": "待接入归因",
+                "reason_placeholder": ths_reason,
                 "same_concept_lu": "--",
                 "same_concept_up": "--",
                 "anomaly_level": anom.highest_level,

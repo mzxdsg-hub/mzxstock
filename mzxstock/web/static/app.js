@@ -173,6 +173,9 @@ async function runScan() {
     $("kpi-strong").textContent = data.counts?.STRONG_CANDIDATE ?? 0;
     $("kpi-cand").textContent = data.counts?.CANDIDATE ?? 0;
     $("kpi-filtered").textContent = data.counts?.FILTERED ?? 0;
+    if ($("scan-source-tag") && data.hot_source) {
+      $("scan-source-tag").textContent = data.hot_source;
+    }
 
     renderScanTable();
 
@@ -212,8 +215,12 @@ function renderScanTable() {
       const score = sig && sig.score ? sig.score.toFixed(1) : "-";
       const pos = sig ? escHtml(sig.suggested_position) : "-";
       const selected = item.symbol === state.selectedSymbol ? "selected" : "";
-      const hitKw = customKws.find((kw) => item.name.includes(kw) || (item.sector || "").includes(kw));
+      const hay = `${item.name} ${item.sector || ""} ${item.ths_reason || ""} ${(item.ths_concepts || []).join(" ")}`;
+      const hitKw = customKws.find((kw) => hay.includes(kw));
       const hitTag = hitKw ? `<span class="kw-hit-tag">${escHtml(hitKw)}</span>` : "";
+      const reasonLine = item.ths_reason
+        ? `<span class="ths-reason-mini" title="${escHtml(item.ths_reason)}">${escHtml(item.ths_reason)}</span>`
+        : "";
       return `
         <tr class="${selected}" data-symbol="${escHtml(item.symbol)}" data-name="${escHtml(item.name)}" data-sector="${escHtml(item.sector || "")}" data-rank="${escHtml(item.hot_rank || "")}">
           <td class="muted">#${escHtml(item.hot_rank || "-")}</td>
@@ -221,6 +228,7 @@ function renderScanTable() {
             <div class="stock-cell">
               <span class="stock-name">${escHtml(item.name)}${hitTag}</span>
               <span class="stock-code">${escHtml(item.symbol)} · ${escHtml(item.sector || "A股")}</span>
+              ${reasonLine}
             </div>
           </td>
           <td>${badgeForStatus(item.status, item.status_label)}</td>
@@ -245,7 +253,15 @@ function renderScanTable() {
 function renderProfileStrip(profile, stockName = "") {
   const el = $("stock-profile-strip");
   if (!el) return;
-  if (!profile || (!profile.industry && !profile.concepts?.length && !profile.float_mcap && !profile.region)) {
+  if (
+    !profile ||
+    (!profile.industry &&
+      !profile.concepts?.length &&
+      !profile.float_mcap &&
+      !profile.region &&
+      !profile.ths_reason &&
+      !profile.ths_rank)
+  ) {
     el.classList.add("hidden");
     el.innerHTML = "";
     return;
@@ -264,13 +280,24 @@ function renderProfileStrip(profile, stockName = "") {
 
   const floatStr = profile.float_mcap > 0 ? `${profile.float_mcap.toFixed(1)}亿` : "--";
   const trStr = profile.turnover_rate > 0 ? `${profile.turnover_rate.toFixed(2)}%` : "--";
+  const thsRankKv = profile.ths_rank
+    ? `<span class="profile-kv">【同花顺热榜】<strong class="text-amber">#${escHtml(profile.ths_rank)}${profile.ths_popularity_tag ? ` · ${escHtml(profile.ths_popularity_tag)}` : ""}</strong></span>`
+    : "";
+  const thsReasonRow = profile.ths_reason
+    ? `<div class="profile-reason-row" title="${escHtml(profile.ths_analyse || profile.ths_reason)}">
+         <span class="profile-label">【大涨/上榜原因】</span>
+         <span class="profile-reason-text">${escHtml(profile.ths_reason)}</span>
+       </div>`
+    : "";
 
   el.innerHTML = `
     <div class="profile-concepts-row">
       <span class="profile-label">【概念题材】</span>
       ${chips || '<span class="muted">暂无概念标签</span>'}
     </div>
+    ${thsReasonRow}
     <div class="profile-meta-row">
+      ${thsRankKv}
       <span class="profile-kv">【一级行业】<strong>${escHtml(profile.industry || "--")}</strong></span>
       <span class="profile-kv">【细分行业】<strong>${escHtml(profile.sub_industry || "--")}</strong></span>
       <span class="profile-kv">【流通市值】<strong>${floatStr}</strong></span>
@@ -1155,7 +1182,7 @@ function initEvents() {
 const PARAM_HELP = {
   hot_rank_top_n: {
     title: "人气排行前 N 名",
-    body: "从腾讯实时「涨幅领涨榜 + 资金成交热榜」交替合并拉取前 N 只活跃股作为选龙池。\n默认 30 名兼顾龙头覆盖与扫描速度；调大可扫更多标的，但耗时略增。",
+    body: "优先直连「同花顺实时热股榜（小时榜）」拉取前 N 只人气活跃股作为选龙池（自动过滤 ST 与次新 N/C 股），并同步带出人气标签与大涨原因；若同花顺接口偶发异常则自动无缝降级回腾讯涨幅+资金热榜。",
   },
   origin_lookback_days: {
     title: "起点回看交易日",
