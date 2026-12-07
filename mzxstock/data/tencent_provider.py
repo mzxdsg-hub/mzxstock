@@ -921,14 +921,15 @@ class TencentProvider:
     # ============================================================
     # PHASE 2 & 3: BENCHMARK INDICES, SECTORS, FULL MARKET & SENTIMENT
     # ============================================================
-    def get_index_kline(self, index_tx_code: str, days: int = 45) -> pd.DataFrame:
+    def get_index_kline(self, index_tx_code: str, days: int = 45, force: bool = False) -> pd.DataFrame:
         """Fetch benchmark index daily OHLCV + amount (万元) via Sohu zs_ + live qt overlay."""
         tx = index_tx_code.lower()
         code6 = self._clean_symbol(tx)
         cache_key = f"idx_{tx}_{days}"
-        cached = self._read_cache(cache_key)
-        if isinstance(cached, list) and cached:
-            return pd.DataFrame(cached)
+        if not force:
+            cached = self._read_cache(cache_key)
+            if isinstance(cached, list) and cached:
+                return pd.DataFrame(cached)
 
         end_dt = datetime.now(_CST)
         start_dt = end_dt - timedelta(days=int(days * 1.9) + 20)
@@ -1226,19 +1227,207 @@ class TencentProvider:
                 return True, round(p0 + (p1 - p0) * ratio, 4)
         return True, 1.0
 
+    def _load_saved_index_curves(self) -> dict[str, dict[str, float]]:
+        p = self.cache_dir / "index_intraday_curves.json"
+        if not p.exists():
+            return {}
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _save_index_curves(self, curves: dict[str, dict[str, float]]) -> None:
+        # Retain latest 7 trading days of 1-minute cumulative curves
+        trimmed = {k: curves[k] for k in sorted(curves.keys())[-7:]}
+        try:
+            (self.cache_dir / "index_intraday_curves.json").write_text(
+                json.dumps(trimmed, ensure_ascii=False), encoding="utf-8"
+            )
+        except Exception:
+            pass
+
+    def _persist_closed_ths_curve(self, trade_date: str) -> None:
+        """Persist today's closed 1-minute SH+SZ cumulative turnover from THS so tomorrow's 较上一日此时 is 100% exact on AWS."""
+        import re
+
+        curves = self._load_saved_index_curves()
+        if trade_date in curves and len(curves[trade_date]) >= 200:
+            return
+        compact_date = trade_date.replace("-", "")
+        per_code: dict[str, dict[str, float]] = {}
+        for ths_code in ("hs_1A0001", "hs_399001"):
+            try:
+                r = self._gentle_get(
+                    f"https://d.10jqka.com.cn/v6/time/{ths_code}/last.js",
+                    timeout=6,
+                    extra_headers={"Referer": "https://stockpage.10jqka.com.cn/"},
+                )
+                m = re.search(r"\((\{.*\})\)", r.text, re.S)
+                if not m:
+                    continue
+                obj = json.loads(m.group(1)).get(ths_code) or {}
+                if str(obj.get("date") or "") != compact_date:
+                    continue
+                bars = [b for b in str(obj.get("data") or "").split(";") if b]
+                cum = 0.0
+                c_map: dict[str, float] = {}
+                for b in bars:
+                    parts = b.split(",")
+                    if len(parts) < 3 or not parts[0]:
+                        continue
+                    try:
+                        cum += float(parts[2] or 0.0) / 1e8
+                    except Exception:
+                        continue
+                    c_map[parts[0]] = round(cum, 2)
+                if len(c_map) >= 200:
+                    per_code[ths_code] = c_map
+            except Exception:
+                continue
+        if len(per_code) == 2:
+            sh_m = per_code["hs_1A0001"]
+            sz_m = per_code["hs_399001"]
+            all_hm = sorted(set(sh_m.keys()) | set(sz_m.keys()))
+            merged: dict[str, float] = {}
+            last_sh = 0.0
+            last_sz = 0.0
+            for hm in all_hm:
+                if hm in sh_m:
+                    last_sh = sh_m[hm]
+                if hm in sz_m:
+                    last_sz = sz_m[hm]
+                merged[hm] = round(last_sh + last_sz, 2)
+            curves[trade_date] = merged
+            self._save_index_curves(curves)
+
+    def _get_prev_day_minute_curve(
+        self, prev_date: str, prev_sh_yi: float, prev_sz_yi: float
+    ) -> tuple[dict[str, float], str]:
+        """
+        Resolve yesterday's minute-by-minute cumulative SH+SZ turnover (亿元):
+        1) Local persisted curve (saved from THS/Tencent — 0 network calls, 100% exact)
+        2) Tencent 5-day 1-min API (exact yuan turnover, skipped if 501 WAF active)
+        3) Yahoo Finance 5d/5m exact yesterday volume curve × yesterday's exact SH/SZ daily turnover (AWS-proof!)
+        """
+        curves = self._load_saved_index_curves()
+        if prev_date in curves and len(curves[prev_date]) >= 40:
+            return curves[prev_date], "exact_cached"
+
+        compact_prev = prev_date.replace("-", "")
+        # Tier 2: Tencent 5-day 1-minute cumulative turnover
+        if time.monotonic() >= getattr(self, "_ifzq_blocked_until", 0.0):
+            try:
+                per_idx: dict[str, dict[str, float]] = {}
+                for code in ("sh000001", "sz399001"):
+                    r = self._gentle_get(
+                        f"https://proxy.finance.qq.com/ifzqgtimg/appstock/app/day/query?code={code}",
+                        timeout=6,
+                    )
+                    days = r.json().get("data", {}).get(code, {}).get("data") or []
+                    for d_obj in days:
+                        if str(d_obj.get("date") or "") == compact_prev:
+                            cmap: dict[str, float] = {}
+                            for line in d_obj.get("data") or []:
+                                ps = str(line).split()
+                                if len(ps) >= 4:
+                                    cmap[ps[0]] = round(float(ps[3]) / 1e8, 2)
+                            if len(cmap) >= 60:
+                                per_idx[code] = cmap
+                            break
+                if len(per_idx) == 2:
+                    sh_m, sz_m = per_idx["sh000001"], per_idx["sz399001"]
+                    all_hm = sorted(set(sh_m.keys()) | set(sz_m.keys()))
+                    merged: dict[str, float] = {}
+                    l_sh = l_sz = 0.0
+                    for hm in all_hm:
+                        if hm in sh_m:
+                            l_sh = sh_m[hm]
+                        if hm in sz_m:
+                            l_sz = sz_m[hm]
+                        merged[hm] = round(l_sh + l_sz, 2)
+                    curves[prev_date] = merged
+                    self._save_index_curves(curves)
+                    return merged, "exact_tencent"
+            except requests.HTTPError as exc:
+                if exc.response is not None and exc.response.status_code in (403, 501):
+                    self._ifzq_blocked_until = time.monotonic() + 1800.0
+            except Exception:
+                pass
+
+        # Tier 3: Yahoo Finance 5d/5m exact yesterday volume curve scaled to yesterday's real SH/SZ turnover
+        try:
+            per_yh: dict[str, dict[str, float]] = {}
+            for ys, full_yi in (("000001.SS", prev_sh_yi), ("399001.SZ", prev_sz_yi)):
+                if full_yi <= 0:
+                    continue
+                r = self._gentle_get(
+                    f"https://query1.finance.yahoo.com/v8/finance/chart/{ys}?range=5d&interval=5m",
+                    timeout=6,
+                )
+                res = (r.json().get("chart", {}).get("result") or [None])[0]
+                if not res:
+                    continue
+                ts_list = res.get("timestamp") or []
+                vols = (res.get("indicators", {}).get("quote") or [{}])[0].get("volume") or []
+                day_bars: list[tuple[str, float]] = []
+                for t_val, v_val in zip(ts_list, vols):
+                    dt = datetime.fromtimestamp(t_val, _CST)
+                    if dt.strftime("%Y-%m-%d") == prev_date:
+                        day_bars.append((dt.strftime("%H%M"), float(v_val or 0.0)))
+                tot_v = sum(v for _, v in day_bars)
+                if tot_v > 0 and len(day_bars) >= 30:
+                    cum_v = 0.0
+                    cmap = {}
+                    for hm, v in day_bars:
+                        cum_v += v
+                        cmap[hm] = round(full_yi * (cum_v / tot_v), 2)
+                    per_yh[ys] = cmap
+            if len(per_yh) == 2:
+                sh_m, sz_m = per_yh["000001.SS"], per_yh["399001.SZ"]
+                all_hm = sorted(set(sh_m.keys()) | set(sz_m.keys()))
+                merged = {}
+                l_sh = l_sz = 0.0
+                for hm in all_hm:
+                    if hm in sh_m:
+                        l_sh = sh_m[hm]
+                    if hm in sz_m:
+                        l_sz = sz_m[hm]
+                    merged[hm] = round(l_sh + l_sz, 2)
+                curves[prev_date] = merged
+                self._save_index_curves(curves)
+                return merged, "yahoo_5m"
+        except Exception:
+            pass
+
+        return {}, "curve_est"
+
+    @staticmethod
+    def _lookup_curve_at_hhmm(curve: dict[str, float], target_hhmm: str) -> Optional[float]:
+        """Find cumulative turnover at exact target_hhmm or nearest earlier minute."""
+        if not curve:
+            return None
+        if target_hhmm in curve:
+            return curve[target_hhmm]
+        earlier = [hm for hm in curve.keys() if hm <= target_hhmm]
+        if earlier:
+            return curve[max(earlier)]
+        return curve[min(curve.keys())]
+
     def get_sentiment_summary(self, force: bool = False) -> dict:
-        """Compute full-market sentiment (1.1.4): breadth, 2-market turnover (SH+SZ), limit stats, cap tiers, capital flow, 3d history."""
+        """Compute full-market sentiment (1.1.4): breadth, 2-market turnover (SH+SZ) + real-time same-time diff, limit stats, cap tiers, capital flow, 3d history."""
         if not force:
             cached = self._read_cache("sentiment_summary")
             if (
                 isinstance(cached, dict)
                 and cached.get("date")
                 and cached.get("turnover", {}).get("market_scope") == "沪深两市"
+                and "prev_same_time_yi" in (cached.get("turnover") or {})
             ):
                 return dict(cached)
         snapshot = self.get_market_snapshot()
-        sh_df = self.get_index_kline("sh000001", days=10)
-        sz_df = self.get_index_kline("sz399001", days=10)
+        sh_df = self.get_index_kline("sh000001", days=10, force=force)
+        sz_df = self.get_index_kline("sz399001", days=10, force=force)
 
         # 1. Breadth & Limit counts
         up_cnt = sum(1 for x in snapshot if x["pct_chg"] > 0)
@@ -1287,7 +1476,7 @@ class TencentProvider:
             if prev_lu_rets:
                 prev_lu_avg_pct = round(sum(prev_lu_rets) / len(prev_lu_rets), 2)
 
-        # 2. Two-market turnover (沪深两市: SH + SZ) & intraday projection vs previous day
+        # 2. Two-market turnover (沪深两市: SH + SZ) & real-time 「较上一日此时」 exact comparison
         daily_5d = []
         if not sh_df.empty and not sz_df.empty:
             sz_map = {str(r["date"]): float(r["amount_yi"]) for _, r in sz_df.iterrows()}
@@ -1298,22 +1487,66 @@ class TencentProvider:
                 daily_5d.append(
                     {
                         "date": d,
+                        "sh_yi": round(sh_amt, 2),
+                        "sz_yi": round(sz_amt, 2),
                         "turnover_yi": round(sh_amt + sz_amt, 1),
                         "sh_pct": round(float(r["pct_chg"]), 2),
                     }
                 )
 
         today_amt = daily_5d[-1]["turnover_yi"] if daily_5d else 0.0
-        prev_amt = daily_5d[-2]["turnover_yi"] if len(daily_5d) >= 2 else today_amt
-        is_intraday, progress = self._compute_intraday_turnover_progress(trade_date)
-        if is_intraday and progress > 0:
-            projected_amt = round(today_amt / progress, 1)
-            diff_amt = round(projected_amt - prev_amt, 1)
-            same_time_diff_amt = round(today_amt - prev_amt * progress, 1)
+        prev_item = daily_5d[-2] if len(daily_5d) >= 2 else None
+        prev_amt = prev_item["turnover_yi"] if prev_item else today_amt
+        now_cst = datetime.now(_CST)
+        is_intraday, progress = self._compute_intraday_turnover_progress(trade_date, now_cst)
+
+        compare_time = "15:00"
+        same_time_source = "close"
+        if is_intraday:
+            hhmm_num = now_cst.hour * 100 + now_cst.minute
+            if 1130 < hhmm_num < 1300:
+                target_hhmm = "1130"
+                compare_time = "11:30"
+            else:
+                target_hhmm = now_cst.strftime("%H%M")
+                compare_time = now_cst.strftime("%H:%M")
+
+            prev_same_time_amt: Optional[float] = None
+            if prev_item:
+                prev_curve, same_time_source = self._get_prev_day_minute_curve(
+                    prev_item["date"], prev_item["sh_yi"], prev_item["sz_yi"]
+                )
+                prev_same_time_amt = self._lookup_curve_at_hhmm(prev_curve, target_hhmm)
+
+            if prev_same_time_amt is not None and prev_same_time_amt > 0:
+                eff_progress = min(1.0, max(0.02, prev_same_time_amt / max(1.0, prev_amt)))
+                same_time_diff_amt = round(today_amt - prev_same_time_amt, 1)
+                projected_amt = round(today_amt / eff_progress, 1)
+                diff_amt = round(projected_amt - prev_amt, 1)
+                progress = round(eff_progress, 4)
+            else:
+                prev_same_time_amt = round(prev_amt * progress, 1)
+                same_time_diff_amt = round(today_amt - prev_same_time_amt, 1)
+                projected_amt = round(today_amt / progress, 1) if progress > 0 else today_amt
+                diff_amt = round(projected_amt - prev_amt, 1)
+                same_time_source = "curve_est"
+            same_time_diff_pct = (
+                round((same_time_diff_amt / prev_same_time_amt) * 100.0, 1)
+                if prev_same_time_amt > 0
+                else 0.0
+            )
         else:
+            # Market closed: persist today's exact 1-min THS curve on disk for tomorrow's 较上一日此时
+            if trade_date == now_cst.strftime("%Y-%m-%d") and (now_cst.hour * 100 + now_cst.minute) >= 1502:
+                try:
+                    self._persist_closed_ths_curve(trade_date)
+                except Exception:
+                    pass
+            prev_same_time_amt = prev_amt
             projected_amt = today_amt
             diff_amt = round(today_amt - prev_amt, 1)
             same_time_diff_amt = diff_amt
+            same_time_diff_pct = round((diff_amt / prev_amt) * 100.0, 1) if prev_amt > 0 else 0.0
         diff_pct = round((diff_amt / prev_amt) * 100.0, 1) if prev_amt > 0 else 0.0
 
         # Use projected full-day turnover for today during trading hours so 3d/5d averages aren't depressed intraday
@@ -1441,12 +1674,16 @@ class TencentProvider:
             "turnover": {
                 "market_scope": "沪深两市",
                 "is_intraday": is_intraday,
+                "compare_time": compare_time,
+                "same_time_source": same_time_source,
                 "progress_pct": round(progress * 100.0, 1),
                 "today_yi": today_amt,
                 "projected_yi": projected_amt,
                 "prev_yi": prev_amt,
+                "prev_same_time_yi": prev_same_time_amt,
                 "diff_yi": diff_amt,
                 "same_time_diff_yi": same_time_diff_amt,
+                "same_time_diff_pct": same_time_diff_pct,
                 "diff_pct": diff_pct,
                 "avg_3d_yi": avg_3d_amt,
                 "avg_5d_yi": avg_5d_amt,

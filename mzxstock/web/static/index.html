@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>mzxstock · 选股大盘与短线量化终端</title>
   <meta name="description" content="跟随资金与情绪的A股选股大盘、三级异动监控、资金抢筹与历史回测终端" />
-  <link rel="stylesheet" href="/static/styles.css?v=11" />
+  <link rel="stylesheet" href="/static/styles.css?v=12" />
 </head>
 <body>
   <header class="topbar">
@@ -104,10 +104,11 @@
                 <div class="bar-up" id="sent-bar-up" style="width:48%"></div>
               </div>
               <div class="turnover-summary">
-                <div>今日两市成交额总计 <strong id="sent-amt-today">--</strong></div>
-                <div>较上一日 <strong id="sent-amt-diff">--</strong></div>
+                <div><span id="sent-amt-today-lbl">今日两市实时成交额</span> <strong id="sent-amt-today">--</strong></div>
+                <div><span id="sent-amt-diff-lbl">较上一日此时</span> <strong id="sent-amt-diff">--</strong></div>
               </div>
               <div class="turnover-substats">
+                <span id="sent-proj-wrap" class="hidden">预计全天 <strong id="sent-amt-proj">--</strong></span>
                 <span>3日均成交额 <strong id="sent-amt-3d">--</strong></span>
                 <span>5日均成交额 <strong id="sent-amt-5d">--</strong></span>
                 <span>近3日上证涨数 <strong id="sent-up-3d">--</strong></span>
@@ -908,7 +909,7 @@
     <p id="help-popover-body" class="help-popover-body"></p>
   </div>
 
-  <script src="/static/app.js?v=11"></script>
-  <script src="/static/modules.js?v=11"></script>
+  <script src="/static/app.js?v=12"></script>
+  <script src="/static/modules.js?v=12"></script>
 </body>
 </html>

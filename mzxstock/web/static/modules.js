@@ -318,19 +318,49 @@
     $("sent-bar-flat").style.width = `${Math.max(1, (b.flat_count / tot) * 100)}%`;
     $("sent-bar-up").style.width = `${(b.up_count / tot) * 100}%`;
 
-    // Turnover (沪深两市: intraday projected full-day vs yesterday; post-close actual full-day vs yesterday)
+    // Turnover (沪深两市: 同花顺样式「较上一日此时」多了红/少了绿 + 盘中预计全天)
     const t = d.turnover;
-    if (t.is_intraday && t.projected_yi) {
-      $("sent-amt-today").textContent = `${t.today_yi.toFixed(0)}亿 (预计全天 ${t.projected_yi.toFixed(0)}亿)`;
+    const todayLbl = $("sent-amt-today-lbl");
+    const diffLbl = $("sent-amt-diff-lbl");
+    const projWrap = $("sent-proj-wrap");
+    const projEl = $("sent-amt-proj");
+
+    $("sent-amt-today").textContent = `${t.today_yi.toFixed(0)}亿`;
+
+    if (t.is_intraday) {
+      if (todayLbl) todayLbl.textContent = "今日两市实时成交额";
+      const tmSuffix = t.compare_time ? `(${t.compare_time})` : "";
+      if (diffLbl) diffLbl.textContent = `较上一日此时${tmSuffix}`;
+
+      const stDiff = Number(t.same_time_diff_yi ?? t.diff_yi ?? 0);
+      const stCls = stDiff >= 0 ? "text-up" : "text-down";
+      const stSign = stDiff >= 0 ? "+" : "";
+      const stPct =
+        t.same_time_diff_pct !== undefined && t.same_time_diff_pct !== null
+          ? ` (${t.same_time_diff_pct >= 0 ? "+" : ""}${Number(t.same_time_diff_pct).toFixed(1)}%)`
+          : "";
+      $("sent-amt-diff").innerHTML = `<span class="${stCls}">${stSign}${stDiff.toFixed(0)}亿${stPct}</span>`;
+
+      if (projWrap && projEl && t.projected_yi) {
+        const pDiff = Number(t.diff_yi ?? 0);
+        const pCls = pDiff >= 0 ? "text-up" : "text-down";
+        const pWord = pDiff >= 0 ? "放量" : "缩量";
+        projEl.innerHTML = `${t.projected_yi.toFixed(0)}亿 <span class="${pCls}">(${pWord}${pDiff >= 0 ? "+" : ""}${pDiff.toFixed(0)}亿)</span>`;
+        projWrap.classList.remove("hidden");
+      }
     } else {
-      $("sent-amt-today").textContent = `${t.today_yi.toFixed(0)}亿`;
+      if (todayLbl) todayLbl.textContent = "今日两市成交额总计";
+      if (diffLbl) diffLbl.textContent = "较上一日";
+      const dVal = Number(t.diff_yi ?? 0);
+      const dCls = dVal >= 0 ? "text-up" : "text-down";
+      const dSign = dVal >= 0 ? "+" : "";
+      const pctStr =
+        t.diff_pct !== undefined && t.diff_pct !== null
+          ? ` (${t.diff_pct >= 0 ? "+" : ""}${Number(t.diff_pct).toFixed(1)}%)`
+          : "";
+      $("sent-amt-diff").innerHTML = `<span class="${dCls}">${dSign}${dVal.toFixed(0)}亿${pctStr}</span>`;
+      if (projWrap) projWrap.classList.add("hidden");
     }
-    const diffCls = t.diff_yi >= 0 ? "text-up" : "text-down";
-    const diffWord = (t.is_intraday ? "预计" : "") + (t.diff_yi >= 0 ? "放量" : "缩量");
-    const pctStr = t.diff_pct !== undefined && t.diff_pct !== null
-      ? ` (${t.diff_pct >= 0 ? "+" : ""}${Number(t.diff_pct).toFixed(1)}%)`
-      : "";
-    $("sent-amt-diff").innerHTML = `<span class="${diffCls}">${diffWord} ${t.diff_yi >= 0 ? "+" : ""}${t.diff_yi.toFixed(0)}亿${pctStr}</span>`;
     $("sent-amt-3d").textContent = `${t.avg_3d_yi.toFixed(0)}亿`;
     $("sent-amt-5d").textContent = `${t.avg_5d_yi.toFixed(0)}亿`;
     $("sent-up-3d").textContent = `${t.up_days_3d} / 3 天`;

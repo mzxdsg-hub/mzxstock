@@ -363,5 +363,18 @@ def test_ths_hot_list_primary_and_fallback(tmp_path, monkeypatch):
     assert fb[0].sector.startswith("腾讯·")
 
 
+def test_lookup_prev_minute_curve():
+    """Minute curve lookup finds exact minute or nearest earlier minute for 较上一日此时 comparison."""
+    from mzxstock.data.tencent_provider import TencentProvider
+
+    curve = {"0930": 171.8, "1000": 5200.5, "1130": 12976.1, "1309": 13729.2, "1500": 21500.0}
+    assert TencentProvider._lookup_curve_at_hhmm(curve, "1130") == 12976.1
+    assert TencentProvider._lookup_curve_at_hhmm(curve, "1135") == 12976.1  # nearest earlier
+    assert TencentProvider._lookup_curve_at_hhmm(curve, "1309") == 13729.2
+    assert TencentProvider._lookup_curve_at_hhmm(curve, "0925") == 171.8
+    assert TencentProvider._lookup_curve_at_hhmm({}, "1130") is None
+
+
+
 
 
