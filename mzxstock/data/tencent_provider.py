@@ -1484,6 +1484,19 @@ class TencentProvider:
                 d = str(r["date"])
                 sh_amt = float(r["amount_yi"])
                 sz_amt = sz_map.get(d, 0.0)
+                if d == trade_date and (sh_amt <= 0.0 or sz_amt <= 0.0):
+                    # Safeguard against transient qt.gtimg.cn timeout on one of the two indices:
+                    # fall back to summing all individual SH/SZ stocks from the live snapshot (~99.98% exact)
+                    if sh_amt <= 0.0:
+                        sh_amt = round(
+                            sum(x["turnover_wan"] for x in snapshot if x["tx_code"].startswith("sh")) / 10000.0,
+                            2,
+                        )
+                    if sz_amt <= 0.0:
+                        sz_amt = round(
+                            sum(x["turnover_wan"] for x in snapshot if x["tx_code"].startswith("sz")) / 10000.0,
+                            2,
+                        )
                 daily_5d.append(
                     {
                         "date": d,
