@@ -208,3 +208,187 @@ class AccumulatorStore:
                 for r in recent_regimes
             ],
         }
+
+    # ------------------------------------------------------------
+    # Sprint 2: X2 Intraday 3-Color Signals & 资金猛拉 Surge Events
+    # ------------------------------------------------------------
+    def insert_intraday_signal(
+        self,
+        *,
+        date: str,
+        trigger_time: str,
+        symbol: str,
+        name: str,
+        strategy_id: str,
+        tier: str,
+        color: str,
+        trigger_price: float,
+        has_surge: bool = False,
+        quadrant: str = "",
+        risk_flags: list[dict] | None = None,
+    ) -> int:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO v2_intraday_signals
+                    (date, trigger_time, symbol, name, strategy_id, tier, color,
+                     trigger_price, has_surge, quadrant, risk_flags_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    date,
+                    trigger_time,
+                    symbol,
+                    name,
+                    strategy_id,
+                    tier,
+                    color,
+                    round(float(trigger_price), 2),
+                    1 if has_surge else 0,
+                    quadrant,
+                    json.dumps(risk_flags or [], ensure_ascii=False),
+                ),
+            )
+            return int(cur.lastrowid or 0)
+
+    def update_signal_sim_fill(
+        self, signal_id: int, sim_fill_price: float, unfillable: bool = False
+    ) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE v2_intraday_signals
+                SET sim_fill_price = ?, unfillable = ?
+                WHERE id = ?
+                """,
+                (round(float(sim_fill_price), 2), 1 if unfillable else 0, signal_id),
+            )
+
+    def mark_signal_surge(self, date: str, symbol: str) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE v2_intraday_signals
+                SET has_surge = 1
+                WHERE date = ? AND symbol = ?
+                """,
+                (date, symbol),
+            )
+
+    def get_signals_by_date(self, date: str, limit: int = 80) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, date, trigger_time, symbol, name, strategy_id, tier, color,
+                       trigger_price, sim_fill_price, unfillable, has_surge, quadrant,
+                       risk_flags_json, ret_t1, ret_t3, ret_t5, settled
+                FROM v2_intraday_signals
+                WHERE date = ?
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (date, limit),
+            ).fetchall()
+        out = []
+        for r in rows:
+            try:
+                rf = json.loads(r[13]) if r[13] else []
+            except Exception:
+                rf = []
+            out.append(
+                {
+                    "id": r[0],
+                    "date": r[1],
+                    "trigger_time": r[2],
+                    "symbol": r[3],
+                    "name": r[4],
+                    "strategy_id": r[5],
+                    "tier": r[6],
+                    "color": r[7],
+                    "trigger_price": r[8],
+                    "sim_fill_price": r[9],
+                    "unfillable": bool(r[10]),
+                    "has_surge": bool(r[11]),
+                    "quadrant": r[12],
+                    "risk_flags": rf,
+                    "ret_t1": r[14],
+                    "ret_t3": r[15],
+                    "ret_t5": r[16],
+                    "settled": bool(r[17]),
+                }
+            )
+        return out
+
+    def insert_surge_event(
+        self,
+        *,
+        date: str,
+        event_time: str,
+        symbol: str,
+        price: float,
+        pct_chg: float,
+        speed_1m: float,
+        vol_ratio_1m: float,
+        surge_type: str,
+    ) -> int:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO v2_surge_events
+                    (date, event_time, symbol, price, pct_chg, speed_1m, vol_ratio_1m, surge_type)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    date,
+                    event_time,
+                    symbol,
+                    round(float(price), 2),
+                    round(float(pct_chg), 2),
+                    round(float(speed_1m), 2),
+                    round(float(vol_ratio_1m), 2),
+                    surge_type,
+                ),
+            )
+            return int(cur.lastrowid or 0)
+
+    def get_surge_events_by_date(
+        self, date: str, symbol: str | None = None, limit: int = 120
+    ) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            if symbol:
+                rows = conn.execute(
+                    """
+                    SELECT id, date, event_time, symbol, price, pct_chg, speed_1m, vol_ratio_1m, surge_type
+                    FROM v2_surge_events
+                    WHERE date = ? AND symbol = ?
+                    ORDER BY event_time ASC, id ASC
+                    LIMIT ?
+                    """,
+                    (date, symbol, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT id, date, event_time, symbol, price, pct_chg, speed_1m, vol_ratio_1m, surge_type
+                    FROM v2_surge_events
+                    WHERE date = ?
+                    ORDER BY id DESC
+                    LIMIT ?
+                    """,
+                    (date, limit),
+                ).fetchall()
+        return [
+            {
+                "id": r[0],
+                "date": r[1],
+                "event_time": r[2],
+                "symbol": r[3],
+                "price": r[4],
+                "pct_chg": r[5],
+                "speed_1m": r[6],
+                "vol_ratio_1m": r[7],
+                "surge_type": r[8],
+            }
+            for r in rows
+        ]
+

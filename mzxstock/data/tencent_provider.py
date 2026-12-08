@@ -484,14 +484,22 @@ class TencentProvider:
 
         ts_raw = parts[30] if len(parts) > 30 else ""
         date_str = f"{ts_raw[:4]}-{ts_raw[4:6]}-{ts_raw[6:8]}" if len(ts_raw) >= 8 else ""
+        time_str = f"{ts_raw[8:10]}:{ts_raw[10:12]}:{ts_raw[12:14]}" if len(ts_raw) >= 14 else ""
         return {
             "symbol": cls._clean_symbol(symbol),
             "name": parts[1].strip(),
             "date": date_str,
+            "time": time_str,
             "close": round(_f(3), 2),
             "prev_close": round(_f(4), 2),
             "open": round(_f(5), 2),
             "volume": _f(6),
+            "amount_wan": round(_f(37), 2),
+            "bid1_price": round(_f(9), 2),
+            "bid1_vol": _f(10),
+            "bid3_vol_sum": _f(10) + _f(12) + _f(14),
+            "ask1_price": round(_f(19), 2),
+            "ask1_vol": _f(20),
             "pct_chg": round(_f(32), 2),
             "high": round(_f(33), 2),
             "low": round(_f(34), 2),
@@ -519,18 +527,21 @@ class TencentProvider:
             self._write_cache(cache_key, snap)
         return snap
 
-    def get_realtime_quotes_batch(self, symbols: list[str]) -> dict[str, dict]:
+    def get_realtime_quotes_batch(
+        self, symbols: list[str], *, bypass_cache: bool = False
+    ) -> dict[str, dict]:
         """Batch-fetch real-time snapshots in 1 HTTP request per 40 stocks via qt.gtimg.cn."""
         result: dict[str, dict] = {}
         missing: list[tuple[str, str]] = []
         for sym in symbols:
             code = self._clean_symbol(sym)
             tx_code = self._to_tx_code(code)
-            cached = self._read_cache(f"qt_{tx_code}", intraday=True)
-            if isinstance(cached, dict) and cached.get("symbol"):
-                result[code] = cached
-            else:
-                missing.append((code, tx_code))
+            if not bypass_cache:
+                cached = self._read_cache(f"qt_{tx_code}", intraday=True)
+                if isinstance(cached, dict) and cached.get("symbol"):
+                    result[code] = cached
+                    continue
+            missing.append((code, tx_code))
 
         for i in range(0, len(missing), 40):
             chunk = missing[i : i + 40]

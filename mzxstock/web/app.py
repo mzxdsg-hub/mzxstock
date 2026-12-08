@@ -25,7 +25,13 @@ from mzxstock.config import BacktestParams, StrategyParams
 from mzxstock.data.akshare_provider import AKShareProvider
 from mzxstock.data.sample_data import SampleDataProvider
 from mzxstock.data.tencent_provider import TencentProvider
-from mzxstock.strategies import get_active_plugins, list_strategy_slots
+from mzxstock.intraday import (
+    IntradayMonitor,
+    WebhookConfig,
+    WebhookNotifier,
+    detect_surges_from_intraday_ticks,
+)
+from mzxstock.strategies import PriceBands, get_active_plugins, list_strategy_slots
 from mzxstock.strategy.anomaly import (
     detect_recent_multi_board,
     evaluate_stock_anomaly,
@@ -41,6 +47,20 @@ _sample_provider = SampleDataProvider()
 _tencent_provider = TencentProvider()
 _akshare_provider = AKShareProvider()
 _accumulator_store = AccumulatorStore(_tencent_provider.cache_dir / "v2_accumulator.db")
+_webhook_notifier = WebhookNotifier(_tencent_provider.cache_dir / "v2_webhook_config.json")
+
+
+def _build_default_v2_hub() -> dict:
+    return api_v2_hub(V2HubRequest(source="live"))
+
+
+_v2_monitor = IntradayMonitor(
+    provider=_tencent_provider,
+    store=_accumulator_store,
+    notifier=_webhook_notifier,
+    pool_builder=_build_default_v2_hub,
+    poll_interval_sec=5.0,
+)
 
 _prewarm_stop = threading.Event()
 
@@ -62,16 +82,21 @@ def _prewarm_loop() -> None:
 
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
-    enable_prewarm = os.getenv("MZXSTOCK_ENABLE_PREWARM", "1") == "1" and not os.getenv("PYTEST_CURRENT_TEST")
+    is_test = bool(os.getenv("PYTEST_CURRENT_TEST"))
+    enable_prewarm = os.getenv("MZXSTOCK_ENABLE_PREWARM", "1") == "1" and not is_test
+    enable_v2_mon = os.getenv("MZXSTOCK_ENABLE_V2_MONITOR", "1") == "1" and not is_test
     worker: Optional[threading.Thread] = None
     if enable_prewarm:
         _prewarm_stop.clear()
         worker = threading.Thread(target=_prewarm_loop, name="mzxstock-prewarm", daemon=True)
         worker.start()
+    if enable_v2_mon:
+        _v2_monitor.start()
     try:
         yield
     finally:
         _prewarm_stop.set()
+        _v2_monitor.stop()
         if worker and worker.is_alive():
             worker.join(timeout=1.0)
 
@@ -901,7 +926,7 @@ def api_v2_hub(req: V2HubRequest):
         else ("内置样本" if actual_source == "sample" else "腾讯资金热榜(兜底)")
     )
 
-    return {
+    payload = {
         "updated_at": time.strftime("%H:%M:%S"),
         "source": actual_source,
         "hot_source": hot_source,
@@ -919,5 +944,122 @@ def api_v2_hub(req: V2HubRequest):
         "tiers": tiers,
         "accumulator_stats": _accumulator_store.get_stats(),
     }
+    if actual_source == "live" and not _v2_monitor._frozen_date:
+        try:
+            _v2_monitor.freeze_pool(hub_payload=payload)
+        except Exception:
+            pass
+    return payload
+
+
+# ============================================================
+# V2 SPRINT 2: X2 盘中三色买点监控、资金猛拉留痕与 Webhook 推送口
+# ============================================================
+@app.get("/api/v2/intraday/state")
+def api_v2_intraday_state():
+    return _v2_monitor.get_state()
+
+
+@app.post("/api/v2/intraday/freeze")
+def api_v2_intraday_freeze(req: V2HubRequest):
+    hub_data = api_v2_hub(req)
+    state = _v2_monitor.freeze_pool(hub_payload=hub_data)
+    if req.source == "live":
+        try:
+            _v2_monitor.poll_once()
+            state = _v2_monitor.get_state()
+        except Exception:
+            pass
+    return state
+
+
+@app.get("/api/v2/intraday/chart/{symbol}")
+def api_v2_intraday_chart(symbol: str, source: Literal["live", "sample"] = "live"):
+    code = symbol.strip()
+    if not SYMBOL_RE.fullmatch(code):
+        raise HTTPException(status_code=400, detail="股票代码格式无效，请输入6位数字A股代码")
+
+    if source == "sample":
+        intraday = _sample_provider.get_intraday(code)
+        name = code
+        for s in _sample_provider.get_hot_stocks(100):
+            if s.symbol == code:
+                name = s.name
+                break
+    else:
+        intraday = {"symbol": code, "date": "", "prev_close": 0.0, "ticks": []}
+        for provider in (_tencent_provider, _akshare_provider):
+            try:
+                cand = provider.get_intraday(code)
+                if cand.get("ticks"):
+                    intraday = cand
+                    break
+            except Exception:
+                continue
+        name = _tencent_provider.get_stock_name(code)
+
+    ticks = intraday.get("ticks") or []
+    prev_close = float(intraday.get("prev_close") or 0.0)
+    trade_date = str(intraday.get("date") or "")
+
+    # Merge live-captured SQLite surges + 1-minute intraday replay surges (deduped by HH:MM)
+    live_surges = (
+        _accumulator_store.get_surge_events_by_date(trade_date, symbol=code)
+        if trade_date
+        else []
+    )
+    replay_surges = detect_surges_from_intraday_ticks(ticks, prev_close)
+    merged_surges: list[dict] = []
+    seen_min: set[str] = set()
+    for s in live_surges:
+        hm = str(s.get("event_time") or "")[:5]
+        if hm:
+            seen_min.add(hm)
+        merged_surges.append({**s, "source": "live_5s"})
+    for s in replay_surges:
+        hm = str(s.get("event_time") or "")[:5]
+        if hm and hm not in seen_min:
+            seen_min.add(hm)
+            merged_surges.append(s)
+    merged_surges.sort(key=lambda x: str(x.get("event_time") or ""))
+
+    signals = [
+        s
+        for s in (_accumulator_store.get_signals_by_date(trade_date, limit=100) if trade_date else [])
+        if s["symbol"] == code
+    ]
+    bands = PriceBands()
+    price_levels = bands.compute_prices(prev_close)
+
+    return {
+        "symbol": code,
+        "name": name,
+        "date": trade_date,
+        "prev_close": round(prev_close, 2),
+        "price_levels": price_levels,
+        "ticks": ticks,
+        "surges": merged_surges,
+        "signals": signals,
+    }
+
+
+@app.get("/api/v2/webhook/config")
+def api_v2_webhook_get():
+    return _webhook_notifier.get_config().model_dump()
+
+
+@app.post("/api/v2/webhook/config")
+def api_v2_webhook_save(cfg: WebhookConfig):
+    try:
+        saved = _webhook_notifier.save_config(cfg)
+        return saved.model_dump()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/v2/webhook/test")
+def api_v2_webhook_test(cfg: WebhookConfig):
+    return _webhook_notifier.send_test(cfg)
+
 
 

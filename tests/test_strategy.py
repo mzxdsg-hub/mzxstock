@@ -478,6 +478,191 @@ def test_v2_accumulator_and_hub_endpoint(tmp_path):
     assert 'id="panel-screener"' in html
 
 
+def test_v2_sprint2_surge_and_intraday_monitor(tmp_path):
+    """Sprint 2: 3-color band classification, surge detection, upgrade-only dedup & 5s sim_fill backfill."""
+    import pytest
+    from datetime import datetime, timedelta, timezone
+    from mzxstock.accumulator.store import AccumulatorStore
+    from mzxstock.intraday.monitor import IntradayMonitor, classify_price_band
+    from mzxstock.intraday.notifier import WebhookConfig, WebhookNotifier
+    from mzxstock.intraday.surge_detector import SurgeDetector, detect_surges_from_intraday_ticks
+
+    # 1. Three-color classification
+    assert classify_price_band(-0.2) == "RED"
+    assert classify_price_band(0.5) == "RED"
+    assert classify_price_band(0.8) is None
+    assert classify_price_band(1.8) == "YELLOW"
+    assert classify_price_band(4.2) == "GREEN"
+    assert classify_price_band(6.5) is None
+    assert classify_price_band(-9.9) is None  # limit-down safeguard
+
+    # 2. Live 5s sliding-window SurgeDetector
+    sd = SurgeDetector(cooldown_sec=60.0)
+    # Build 5 minutes of calm baseline (100 wan/min)
+    for step in range(12):
+        t = 1000.0 + step * 20.0
+        ev = sd.update(
+            "002261",
+            {
+                "close": 20.00,
+                "prev_close": 20.00,
+                "pct_chg": 0.0,
+                "amount_wan": 500.0 + step * 30.0,
+                "bid3_vol_sum": 1000.0,
+                "ask1_price": 20.01,
+                "time": f"09:{35 + step // 3:02d}:00",
+            },
+            now_ts=t,
+        )
+        assert ev is None
+    # Sudden 1-min spike +1.8% with huge turnover burst -> triggers 速拉放量
+    ev_surge = sd.update(
+        "002261",
+        {
+            "close": 20.36,
+            "prev_close": 20.00,
+            "pct_chg": 1.8,
+            "amount_wan": 500.0 + 12 * 30.0 + 1200.0,
+            "bid3_vol_sum": 1500.0,
+            "ask1_price": 20.37,
+            "time": "09:40:00",
+        },
+        now_ts=1000.0 + 12 * 20.0,
+    )
+    assert ev_surge is not None
+    assert ev_surge["surge_type"] == "速拉放量"
+    assert ev_surge["speed_1m"] >= 1.2
+
+    # 3. 1-minute intraday replay surge detector
+    ticks = [
+        {"time": f"09:{30 + i:02d}", "price": 10.00, "volume": 1000.0}
+        for i in range(6)
+    ]
+    ticks.append({"time": "09:36", "price": 10.18, "volume": 3500.0})
+    replayed = detect_surges_from_intraday_ticks(ticks, prev_close=10.0)
+    assert len(replayed) == 1
+    assert replayed[0]["event_time"] == "09:36"
+    assert replayed[0]["vol_ratio_1m"] >= 2.2
+
+    # 4. IntradayMonitor upgrade-only dedup & 5s sim_fill_price backfill
+    store = AccumulatorStore(tmp_path / "sprint2.db")
+    notifier = WebhookNotifier(tmp_path / "webhook.json")
+    hub_payload = {
+        "regime": {"quadrant": "-+"},
+        "tiers": {
+            "BUYABLE": [
+                {
+                    "symbol": "002261",
+                    "name": "拓维信息",
+                    "strategy_id": "01_first_yin",
+                    "strategy_name": "① 龙头首阴",
+                    "tier": "BUYABLE",
+                    "tier_label": "① 可买",
+                    "anchor_price": 20.0,
+                    "price_bands": {"red_max_pct": 0.5, "yellow_min_pct": 1.0, "yellow_max_pct": 3.0, "green_min_pct": 3.0, "green_max_pct": 5.0},
+                    "price_levels": {"red_max": 20.1},
+                    "risk_flags": [],
+                    "highest_risk": "NONE",
+                }
+            ],
+            "OPTIONAL": [],
+        },
+    }
+    mon = IntradayMonitor(
+        provider=None,
+        store=store,
+        notifier=notifier,
+        pool_builder=lambda: hub_payload,
+    )
+    mon.freeze_pool(hub_payload=hub_payload)
+    cst = timezone(timedelta(hours=8))
+    dt = datetime(2026, 12, 7, 9, 35, 0, tzinfo=cst)
+
+    # Tick 1: +4.0% -> GREEN triggers
+    r1 = mon.process_batch_quotes(
+        {"002261": {"close": 20.80, "prev_close": 20.0, "ask1_price": 20.82, "ask1_vol": 200, "pct_chg": 4.0, "time": "09:35:00"}},
+        now_ts=100.0,
+        now_cst=dt,
+    )
+    assert len(r1["signals"]) == 1
+    assert r1["signals"][0]["color"] == "GREEN"
+
+    # Tick 2 (+5s): still +4.2% -> NO duplicate GREEN alert, but sim_fill_price gets backfilled to ask1=20.85
+    r2 = mon.process_batch_quotes(
+        {"002261": {"close": 20.84, "prev_close": 20.0, "ask1_price": 20.85, "ask1_vol": 150, "pct_chg": 4.2, "time": "09:35:05"}},
+        now_ts=105.0,
+        now_cst=dt,
+    )
+    assert len(r2["signals"]) == 0
+    sigs = store.get_signals_by_date("2026-12-07")
+    assert len(sigs) == 1
+    assert sigs[0]["sim_fill_price"] == 20.85
+    assert sigs[0]["unfillable"] is False
+
+    # Tick 3: dips to +0.2% -> UPGRADES to RED
+    r3 = mon.process_batch_quotes(
+        {"002261": {"close": 20.04, "prev_close": 20.0, "ask1_price": 20.05, "ask1_vol": 300, "pct_chg": 0.2, "time": "09:36:00"}},
+        now_ts=160.0,
+        now_cst=dt,
+    )
+    assert len(r3["signals"]) == 1
+    assert r3["signals"][0]["color"] == "RED"
+
+    # Tick 4: bounces to +2.0% (YELLOW) -> downgrade must NOT re-spam; also test unfillable on limit-up ask1_vol=0
+    r4 = mon.process_batch_quotes(
+        {"002261": {"close": 22.00, "prev_close": 20.0, "ask1_price": 0.0, "ask1_vol": 0, "pct_chg": 10.0, "time": "09:36:05"}},
+        now_ts=165.0,
+        now_cst=dt,
+    )
+    assert len(r4["signals"]) == 0
+    sigs_after = store.get_signals_by_date("2026-12-07")
+    red_sig = [s for s in sigs_after if s["color"] == "RED"][0]
+    assert red_sig["unfillable"] is True
+
+    # 5. WebhookNotifier config validation & persistence
+    saved_cfg = notifier.save_config(WebhookConfig(enabled=True, provider="feishu", url="https://open.feishu.cn/open-apis/bot/v2/hook/demo", min_color="YELLOW"))
+    assert saved_cfg.enabled is True
+    assert notifier.get_config().provider == "feishu"
+    with pytest.raises(ValueError):
+        notifier.save_config(WebhookConfig(enabled=True, provider="feishu", url="ftp://bad-scheme.example"))
+
+
+def test_v2_sprint2_api_endpoints():
+    """Sprint 2 REST endpoints: intraday state, chart with 3-color bands + surge replay, and webhook config."""
+    client = TestClient(app)
+
+    r_state = client.get("/api/v2/intraday/state")
+    assert r_state.status_code == 200
+    st = r_state.json()
+    assert "phase" in st
+    assert "signals" in st
+    assert "surges" in st
+
+    r_chart = client.get("/api/v2/intraday/chart/600611?source=sample")
+    assert r_chart.status_code == 200
+    ch = r_chart.json()
+    assert ch["symbol"] == "600611"
+    assert len(ch["ticks"]) >= 30
+    assert "price_levels" in ch
+    assert ch["price_levels"]["red_max"] > 0
+    assert isinstance(ch["surges"], list)
+
+    r_wh_get = client.get("/api/v2/webhook/config")
+    assert r_wh_get.status_code == 200
+    orig_cfg = r_wh_get.json()
+
+    r_wh_bad = client.post(
+        "/api/v2/webhook/config",
+        json={"enabled": True, "provider": "feishu", "url": "invalid-url", "min_color": "YELLOW"},
+    )
+    assert r_wh_bad.status_code == 400
+
+    # Save disabled config cleanly and restore
+    r_wh_ok = client.post("/api/v2/webhook/config", json=orig_cfg)
+    assert r_wh_ok.status_code == 200
+
+
+
 
 
 

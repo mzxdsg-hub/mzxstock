@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>mzxstock · 选股大盘与短线量化终端</title>
   <meta name="description" content="跟随资金与情绪的A股选股大盘、三级异动监控、资金抢筹与历史回测终端" />
-  <link rel="stylesheet" href="/static/styles.css?v=13" />
+  <link rel="stylesheet" href="/static/styles.css?v=14" />
 </head>
 <body>
   <header class="topbar">
@@ -901,23 +901,64 @@
         </div>
       </section>
 
-      <!-- TAB 8 (INDEPENDENT V2): 策略中枢 (Sprint 1: ①龙头首阴三层池 + 股/金 2x2 象限 + X3买前风险) -->
+      <!-- TAB 8 (INDEPENDENT V2): 策略中枢 (Sprint 1+2: ①龙头首阴三层池 + 股/金象限 + 盘中5秒三色买点 & 资金猛拉留痕 + Webhook) -->
       <section class="tab-panel" id="panel-v2hub">
         <div class="panel-box v2-header-bar">
           <div class="v2-header-left">
             <div class="top-params-title-row">
-              <h3>策略中枢 <span class="badge badge-buy">v2 · Sprint 1</span></h3>
-              <span class="muted">先以「① 龙头首阴」单战法打穿全链路 · 独立验证页（不影响原选股大盘）</span>
+              <h3>策略中枢 <span class="badge badge-buy">v2 · Sprint 2</span></h3>
+              <span class="v2-phase-pill" id="v2-mon-phase-pill"><i class="cache-dot"></i><span id="v2-mon-phase-txt">盯盘引擎就绪</span></span>
+              <span class="muted" id="v2-meta-info">切换到此页签自动加载...</span>
             </div>
-            <div class="muted" id="v2-meta-info">切换到此页签自动加载...</div>
           </div>
           <div class="panel-actions">
+            <label class="toggle-item" title="触发红/黄/绿买点时播放不同提示音">
+              <input type="checkbox" id="v2-sound-toggle" checked />
+              <span>声音提醒</span>
+            </label>
+            <button type="button" class="btn-ghost" id="btn-v2-test-sound" title="试听红/黄/绿音效">试听</button>
+            <button type="button" class="btn-ghost" id="btn-v2-webhook-toggle">Webhook 推送</button>
             <div class="sub-tabs" id="v2-regime-days-tabs">
               <button class="pill" data-rdays="3">3日象限</button>
               <button class="pill active" data-rdays="5">5日象限</button>
             </div>
-            <button class="btn-primary compact-btn" id="btn-refresh-v2hub">刷新策略中枢</button>
+            <button type="button" class="btn-secondary" id="btn-v2-freeze" title="立即将当前①可买+②可选池冻结给盘中5秒盯盘引擎">冻结盯盘池</button>
+            <button type="button" class="btn-primary compact-btn" id="btn-refresh-v2hub">刷新策略中枢</button>
           </div>
+        </div>
+
+        <!-- Collapsible Webhook Settings Drawer (Sprint 2 pluggable interface) -->
+        <div class="panel-box v2-webhook-drawer hidden" id="v2-webhook-drawer">
+          <div class="panel-header">
+            <h3>Webhook 外部推送口（预留标准插槽 · 支持飞书 / 钉钉 / 企业微信 / 通用 JSON）</h3>
+            <span class="muted" id="v2-wh-status">未启用</span>
+          </div>
+          <form class="v2-wh-form" id="v2-wh-form">
+            <label class="toggle-item">
+              <input type="checkbox" id="v2-wh-enabled" />
+              <span>启用推送</span>
+            </label>
+            <label>平台类型
+              <select id="v2-wh-provider" class="compact-select">
+                <option value="feishu">飞书机器人</option>
+                <option value="dingtalk">钉钉机器人</option>
+                <option value="wecom">企业微信机器人</option>
+                <option value="generic">通用 JSON Webhook</option>
+              </select>
+            </label>
+            <label>最低推送级别
+              <select id="v2-wh-mincolor" class="compact-select">
+                <option value="RED">仅红色最佳买点 (0轴)</option>
+                <option value="YELLOW" selected>黄色及以上 (≤3%)</option>
+                <option value="GREEN">全部三色买点 (≤5%)</option>
+              </select>
+            </label>
+            <label class="v2-wh-url-field">Webhook URL
+              <input type="url" id="v2-wh-url" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..." maxlength="512" />
+            </label>
+            <button type="submit" class="btn-primary compact-btn">保存配置</button>
+            <button type="button" class="btn-secondary" id="btn-v2-wh-test">发送测试消息</button>
+          </form>
         </div>
 
         <!-- Top Dual Grid: 股/金 2x2 Regime Matrix + 9 Strategy Slots -->
@@ -983,8 +1024,40 @@
             </div>
             <div class="v2-slots-grid" id="v2-strategy-slots"></div>
             <div class="v2-roadmap-strip">
-              <span class="badge badge-cand">Sprint 1 已上线</span>
-              <span class="muted">三层常驻池 + 股/金打标 + X3买前风控 · 下一步 Sprint 2：盘中5秒三色弹窗 &amp; 资金猛拉留痕 + Webhook</span>
+              <span class="badge badge-buy">Sprint 2 已上线</span>
+              <span class="muted">09:15 冻结 + 盘中5秒三色买点弹窗/音效 + 分时「资金猛拉」闪电打点 + Webhook 口 · 下一步 Sprint 3：卖点建议 &amp; T+1/3/5 胜率结算</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Sprint 2 Core Panel: X2 盘中三色买点流 + 分时资金猛拉回看 -->
+        <div class="v2-x2-grid">
+          <div class="panel-box v2-signals-panel">
+            <div class="panel-header">
+              <div class="top-params-title-row">
+                <h3>X2 盘中三色买点流</h3>
+                <span class="badge badge-watch" id="v2-signals-count">0 条</span>
+              </div>
+              <span class="muted" id="v2-watch-summary">等待盯盘池冻结...</span>
+            </div>
+            <div class="v2-signals-feed" id="v2-signals-list">
+              <div class="empty-cell">今日盘中触发的红(0轴)/黄(1-3%)/绿(3-5%)买点将实时显示在此并弹窗响铃</div>
+            </div>
+          </div>
+
+          <div class="panel-box v2-replay-panel">
+            <div class="panel-header">
+              <div class="top-params-title-row">
+                <h3 id="v2-chart-title">分时三色带 &amp;「资金猛拉」回看</h3>
+                <span class="muted" id="v2-chart-meta">点击下方任意标的查看分时买点带与⚡猛拉打点</span>
+              </div>
+              <button type="button" class="btn-ghost hidden" id="btn-v2-open-kline">跳转日K详情 →</button>
+            </div>
+            <div class="v2-intraday-canvas-box">
+              <canvas id="v2-intraday-canvas"></canvas>
+            </div>
+            <div class="v2-surge-strip" id="v2-surge-tags-list">
+              <span class="muted">⚡ 资金猛拉事件记录：选中任意标的加载今日分时猛拉明细</span>
             </div>
           </div>
         </div>
@@ -1016,7 +1089,7 @@
             <button class="pill" data-v2tier="OPTIONAL">仅看 ② 可选</button>
             <button class="pill" data-v2tier="WATCH">仅看 ③ 观察</button>
           </div>
-          <span class="muted">点击任意标的直接跳转 K 线与分时复盘 · 策略参数自动同步「选股大盘」当前设置</span>
+          <span class="muted">点击任意标的优先在上方分时图查看「三色买点带 + ⚡资金猛拉」 · 点「跳转日K」进主图复盘</span>
         </div>
 
         <div id="v2-tiers-container" class="v2-tiers-stack">
@@ -1035,8 +1108,11 @@
     <p id="help-popover-body" class="help-popover-body"></p>
   </div>
 
-  <script src="/static/app.js?v=13"></script>
-  <script src="/static/modules.js?v=13"></script>
-  <script src="/static/v2hub.js?v=13"></script>
+  <!-- Sprint 2 Floating 3-Color Toast Alert Stack -->
+  <div id="v2-toast-stack" class="v2-toast-stack" aria-live="assertive"></div>
+
+  <script src="/static/app.js?v=14"></script>
+  <script src="/static/modules.js?v=14"></script>
+  <script src="/static/v2hub.js?v=14"></script>
 </body>
 </html>

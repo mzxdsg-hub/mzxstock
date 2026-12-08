@@ -1922,3 +1922,242 @@ tr.rank-changed {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
+
+/* ============================================================
+   V2 SPRINT 2: X2 Live Signal Stream, Intraday Surge Canvas,
+   Webhook Drawer & Floating 3-Color Toasts
+   ============================================================ */
+.v2-phase-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  background: var(--bg-root);
+  border: 1px solid var(--border-strong);
+  color: var(--text-secondary);
+}
+
+.v2-phase-pill.trading {
+  border-color: rgba(16, 185, 129, 0.55);
+  color: #6ee7b7;
+}
+
+.v2-webhook-drawer {
+  border-color: rgba(56, 189, 248, 0.4);
+}
+
+.v2-wh-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: flex-end;
+}
+
+.v2-wh-form label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.v2-wh-form label.toggle-item {
+  flex-direction: row;
+  align-items: center;
+  color: var(--text-primary);
+  font-size: 12px;
+  padding-bottom: 5px;
+}
+
+.v2-wh-url-field {
+  flex: 1;
+  min-width: 260px;
+}
+
+.v2-wh-url-field input {
+  width: 100%;
+  background: var(--bg-root);
+  border: 1px solid var(--border-strong);
+  color: var(--text-primary);
+  padding: 5px 8px;
+  border-radius: 4px;
+  font-size: 12px;
+  font-family: var(--font-mono);
+}
+
+.v2-x2-grid {
+  display: grid;
+  grid-template-columns: 0.92fr 1.28fr;
+  gap: 14px;
+}
+
+.v2-signals-feed {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 315px;
+  overflow-y: auto;
+}
+
+.v2-sig-item {
+  background: var(--bg-root);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--border-strong);
+  border-radius: 6px;
+  padding: 8px 10px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  transition: background 0.15s;
+}
+
+.v2-sig-item:hover {
+  background: var(--bg-hover);
+}
+
+.v2-sig-item.toast-red {
+  border-left-color: var(--up);
+}
+
+.v2-sig-item.toast-yellow {
+  border-left-color: var(--amber);
+}
+
+.v2-sig-item.toast-green {
+  border-left-color: var(--down);
+}
+
+.v2-sig-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 11px;
+}
+
+.v2-sig-color {
+  font-weight: 600;
+}
+
+.v2-sig-main {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  font-size: 12px;
+}
+
+.v2-intraday-canvas-box {
+  position: relative;
+  width: 100%;
+  height: 260px;
+  background: var(--bg-root);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.v2-intraday-canvas-box canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.v2-surge-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+}
+
+.v2-surge-head {
+  color: var(--amber);
+  font-weight: 600;
+}
+
+.v2-surge-chip,
+.v2-surge-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-family: var(--font-mono);
+  background: rgba(245, 158, 11, 0.16);
+  color: #fde68a;
+  border: 1px solid rgba(245, 158, 11, 0.4);
+}
+
+/* Floating Toast Alert Stack (bottom-right) */
+.v2-toast-stack {
+  position: fixed;
+  right: 18px;
+  bottom: 18px;
+  z-index: 95;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: min(350px, calc(100vw - 32px));
+  pointer-events: none;
+}
+
+.v2-toast-card {
+  pointer-events: auto;
+  background: #171f2e;
+  border: 1px solid var(--border-strong);
+  border-left: 4px solid var(--amber);
+  border-radius: 8px;
+  padding: 10px 12px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+  cursor: pointer;
+}
+
+.v2-toast-card.toast-red {
+  border-left-color: var(--up);
+  border-color: rgba(239, 68, 68, 0.5);
+}
+
+.v2-toast-card.toast-yellow {
+  border-left-color: var(--amber);
+  border-color: rgba(245, 158, 11, 0.5);
+}
+
+.v2-toast-card.toast-green {
+  border-left-color: var(--down);
+  border-color: rgba(16, 185, 129, 0.5);
+}
+
+.v2-toast-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 12px;
+  margin-bottom: 4px;
+}
+
+.v2-toast-close {
+  background: transparent;
+  border: none;
+  color: var(--text-muted);
+  font-size: 16px;
+  cursor: pointer;
+  line-height: 1;
+}
+
+.v2-toast-body {
+  font-size: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+@media (max-width: 1200px) {
+  .v2-x2-grid {
+    grid-template-columns: 1fr;
+  }
+}
