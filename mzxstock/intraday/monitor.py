@@ -52,12 +52,14 @@ class IntradayMonitor:
         store: AccumulatorStore,
         notifier: WebhookNotifier,
         pool_builder: Callable[[], dict[str, Any]],
+        settler_cb: Optional[Callable[[], dict[str, Any]]] = None,
         poll_interval_sec: float = 5.0,
     ) -> None:
         self.provider = provider
         self.store = store
         self.notifier = notifier
         self.pool_builder = pool_builder
+        self.settler_cb = settler_cb
         self.poll_interval_sec = poll_interval_sec
         self.surge_detector = SurgeDetector()
 
@@ -66,6 +68,7 @@ class IntradayMonitor:
         self._thread: Optional[threading.Thread] = None
 
         self._frozen_date: str = ""
+        self._last_settled_date: str = ""
         self._quadrant: str = "--"
         self._watched: dict[str, dict[str, Any]] = {}  # symbol -> candidate dict
         self._live_quotes: dict[str, dict[str, Any]] = {}  # symbol -> latest tick metrics
@@ -297,6 +300,22 @@ class IntradayMonitor:
                     except Exception:
                         pass
 
+            # Auto-settle T+1/T+3/T+5 win rates at >= 15:10 CST once per trading day
+            if (
+                self.settler_cb is not None
+                and now_cst.weekday() < 5
+                and (now_cst.hour * 100 + now_cst.minute) >= 1510
+            ):
+                with self._lock:
+                    need_settle = self._last_settled_date != today_str
+                if need_settle:
+                    try:
+                        self.settler_cb()
+                        with self._lock:
+                            self._last_settled_date = today_str
+                    except Exception:
+                        pass
+
             if phase == "TRADING":
                 try:
                     self.poll_once()
@@ -326,6 +345,7 @@ class IntradayMonitor:
         phase, phase_label = self.get_market_phase(now_cst)
         with self._lock:
             frozen_date = self._frozen_date
+            last_settled_date = self._last_settled_date
             quadrant = self._quadrant
             last_poll = self._last_poll_at
             poll_cnt = self._poll_count
@@ -361,6 +381,7 @@ class IntradayMonitor:
             "phase": phase,
             "phase_label": phase_label,
             "frozen_date": frozen_date,
+            "last_settled_date": last_settled_date,
             "quadrant": quadrant,
             "watched_count": len(watched_rows),
             "watched": watched_rows,

@@ -19,7 +19,13 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from mzxstock.accumulator import AccumulatorStore, compute_market_regime
+from mzxstock.accumulator import (
+    AccumulatorStore,
+    build_winrate_analytics,
+    compute_market_regime,
+    evaluate_position_exit,
+    settle_pending_signals,
+)
 from mzxstock.backtest.engine import run_backtest, run_param_grid
 from mzxstock.config import BacktestParams, StrategyParams
 from mzxstock.data.akshare_provider import AKShareProvider
@@ -54,11 +60,19 @@ def _build_default_v2_hub() -> dict:
     return api_v2_hub(V2HubRequest(source="live"))
 
 
+def _run_default_v2_settlement() -> dict:
+    return settle_pending_signals(
+        _accumulator_store,
+        lambda sym: _tencent_provider.get_kline(sym, days=60),
+    )
+
+
 _v2_monitor = IntradayMonitor(
     provider=_tencent_provider,
     store=_accumulator_store,
     notifier=_webhook_notifier,
     pool_builder=_build_default_v2_hub,
+    settler_cb=_run_default_v2_settlement,
     poll_interval_sec=5.0,
 )
 
@@ -1060,6 +1074,159 @@ def api_v2_webhook_save(cfg: WebhookConfig):
 @app.post("/api/v2/webhook/test")
 def api_v2_webhook_test(cfg: WebhookConfig):
     return _webhook_notifier.send_test(cfg)
+
+
+# ============================================================
+# V2 SPRINT 3: X3 买后持仓卖出建议 + T+1/3/5 自动结算 + 胜率归因看板
+# ============================================================
+class V2OpenPositionRequest(BaseModel):
+    symbol: str = Field(..., min_length=6, max_length=6)
+    name: str = Field(default="", max_length=40)
+    buy_price: float = Field(..., gt=0, le=100000)
+    buy_date: Optional[str] = Field(default=None, max_length=10)
+    strategy_id: str = Field(default="01_first_yin", max_length=32)
+    stop_loss_pct: float = Field(default=-7.5, ge=-20.0, le=-1.0)
+    max_hold_days: int = Field(default=5, ge=1, le=30)
+    signal_id: Optional[int] = None
+    color: str = Field(default="", max_length=12)
+    quadrant: str = Field(default="", max_length=8)
+    notes: str = Field(default="", max_length=200)
+
+
+class V2ClosePositionRequest(BaseModel):
+    close_price: float = Field(..., gt=0, le=100000)
+    close_reason: str = Field(default="手动平仓", max_length=120)
+    close_date: Optional[str] = Field(default=None, max_length=10)
+
+
+@app.get("/api/v2/positions")
+def api_v2_positions_list(
+    status: Optional[Literal["OPEN", "CLOSED"]] = None,
+    source: Literal["live", "sample"] = "live",
+):
+    rows = _accumulator_store.list_positions(status=status, limit=80)
+    open_syms = sorted({r["symbol"] for r in rows if r["status"] == "OPEN"})
+
+    live_quotes: dict[str, dict] = {}
+    if open_syms and source == "live":
+        try:
+            live_quotes = _tencent_provider.get_realtime_quotes_batch(open_syms, bypass_cache=True)
+        except Exception:
+            live_quotes = {}
+
+    kline_map: dict[str, object] = {}
+    for sym in open_syms:
+        try:
+            if source == "sample":
+                kline_map[sym] = _sample_provider.get_kline(sym, days=30)
+            else:
+                kline_map[sym] = _tencent_provider.get_kline(sym, days=30)
+        except Exception:
+            kline_map[sym] = None
+
+    enriched_open = []
+    closed_rows = []
+    sell_alerts = 0
+    for r in rows:
+        if r["status"] == "OPEN":
+            advice = evaluate_position_exit(
+                r,
+                kline_map.get(r["symbol"]),  # type: ignore[arg-type]
+                live_quote=live_quotes.get(r["symbol"]),
+            )
+            if advice["peak_price"] > float(r.get("peak_price") or 0.0):
+                try:
+                    _accumulator_store.update_position_peak(r["id"], advice["peak_price"])
+                except Exception:
+                    pass
+            if advice["severity"] in ("HIGH", "MEDIUM"):
+                sell_alerts += 1
+            enriched_open.append({**r, "exit_advice": advice})
+        else:
+            closed_rows.append(r)
+
+    return {
+        "updated_at": time.strftime("%H:%M:%S"),
+        "open_count": len(enriched_open),
+        "closed_count": len(closed_rows),
+        "sell_alert_count": sell_alerts,
+        "open_positions": enriched_open,
+        "closed_positions": closed_rows[:30],
+    }
+
+
+@app.post("/api/v2/positions")
+def api_v2_positions_open(req: V2OpenPositionRequest):
+    code = req.symbol.strip()
+    if not SYMBOL_RE.fullmatch(code):
+        raise HTTPException(status_code=400, detail="股票代码格式无效，请输入6位数字A股代码")
+    name = req.name.strip()
+    if not name:
+        try:
+            name = _tencent_provider.get_stock_name(code)
+        except Exception:
+            name = code
+    pos_id = _accumulator_store.open_position(
+        symbol=code,
+        name=name,
+        buy_price=req.buy_price,
+        buy_date=req.buy_date,
+        strategy_id=req.strategy_id,
+        stop_loss_pct=req.stop_loss_pct,
+        max_hold_days=req.max_hold_days,
+        signal_id=req.signal_id,
+        color=req.color,
+        quadrant=req.quadrant,
+        notes=req.notes,
+    )
+    return {"ok": True, "id": pos_id, "symbol": code, "name": name}
+
+
+@app.post("/api/v2/positions/{pos_id}/close")
+def api_v2_positions_close(pos_id: int, req: V2ClosePositionRequest):
+    ok = _accumulator_store.close_position(
+        pos_id,
+        close_price=req.close_price,
+        close_reason=req.close_reason,
+        close_date=req.close_date,
+    )
+    if not ok:
+        raise HTTPException(status_code=404, detail="持仓记录不存在或已平仓")
+    return {"ok": True, "id": pos_id}
+
+
+@app.delete("/api/v2/positions/{pos_id}")
+def api_v2_positions_delete(pos_id: int):
+    ok = _accumulator_store.delete_position(pos_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="持仓记录不存在")
+    return {"ok": True, "id": pos_id}
+
+
+@app.post("/api/v2/settlement/run")
+def api_v2_settlement_run():
+    res = _run_default_v2_settlement()
+    return {
+        "updated_at": time.strftime("%H:%M:%S"),
+        **res,
+    }
+
+
+@app.get("/api/v2/analytics")
+def api_v2_analytics(
+    horizon: Literal["t1", "t3", "t5"] = "t3",
+    days: int = 90,
+):
+    days = max(7, min(365, days))
+    signals = _accumulator_store.get_all_signals(days=days, limit=500)
+    data = build_winrate_analytics(signals, horizon=horizon)
+    return {
+        "updated_at": time.strftime("%H:%M:%S"),
+        "days": days,
+        "last_settled_date": _v2_monitor._last_settled_date,
+        **data,
+    }
+
 
 
 

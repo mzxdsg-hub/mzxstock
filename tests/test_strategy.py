@@ -662,6 +662,164 @@ def test_v2_sprint2_api_endpoints():
     assert r_wh_ok.status_code == 200
 
 
+def test_v2_sprint3_exit_advisor_and_settlement(tmp_path):
+    """Sprint 3: X3 post-buy exit rules (with T+1 lock), T+1/3/5 settlement & 4D win-rate analytics."""
+    import pandas as pd
+    from mzxstock.accumulator.exit_advisor import evaluate_position_exit
+    from mzxstock.accumulator.settler import build_winrate_analytics, settle_pending_signals
+    from mzxstock.accumulator.store import AccumulatorStore
+
+    # 1. X3 Exit Advisor rule coverage
+    kdf = pd.DataFrame(
+        [
+            {"date": "2026-12-01", "open": 10.0, "high": 10.2, "low": 9.8, "close": 10.0},
+            {"date": "2026-12-02", "open": 10.1, "high": 10.5, "low": 10.0, "close": 10.2},
+            {"date": "2026-12-03", "open": 10.2, "high": 10.4, "low": 10.0, "close": 10.1},
+            {"date": "2026-12-04", "open": 10.1, "high": 10.3, "low": 9.9, "close": 10.1},
+            {"date": "2026-12-05", "open": 10.1, "high": 10.3, "low": 10.0, "close": 10.2},
+            {"date": "2026-12-08", "open": 10.2, "high": 10.3, "low": 9.9, "close": 10.1},
+        ]
+    )
+    base_pos = {"symbol": "002261", "name": "拓维信息", "buy_date": "2026-12-01", "buy_price": 10.0, "stop_loss_pct": -7.5, "max_hold_days": 5, "peak_price": 10.0}
+
+    # HARD_STOP (-8.0% <= -7.5%)
+    adv_sl = evaluate_position_exit(base_pos, kdf, live_quote={"close": 9.2, "high": 9.9, "prev_close": 10.0}, today_str="2026-12-08")
+    assert adv_sl["action_code"] == "HARD_STOP"
+    assert adv_sl["severity"] == "HIGH"
+
+    # BOMBED_LIMIT_UP (intraday hit +10% limit up at 11.11, faded to 10.40 -> >3.5% drop from high)
+    adv_bomb = evaluate_position_exit(base_pos, kdf.iloc[:2], live_quote={"close": 10.40, "high": 11.11, "prev_close": 10.10}, today_str="2026-12-03")
+    assert adv_bomb["action_code"] == "BOMBED_LIMIT_UP"
+
+    # TRAILING_PROFIT (peak 11.50 = +15%, now 10.80 -> -6.09% from peak)
+    adv_trail = evaluate_position_exit({**base_pos, "peak_price": 11.50}, kdf.iloc[:2], live_quote={"close": 10.80, "high": 11.00, "prev_close": 11.20}, today_str="2026-12-03")
+    assert adv_trail["action_code"] == "TRAILING_PROFIT"
+
+    # NEXT_DAY_SURGE_TRIM (T+1, +7%)
+    adv_trim = evaluate_position_exit(base_pos, kdf.iloc[:2], live_quote={"close": 10.70, "high": 10.75, "prev_close": 10.0}, today_str="2026-12-03")
+    assert adv_trim["action_code"] == "NEXT_DAY_SURGE_TRIM"
+
+    # TIME_STOP (held 5 trading days, +1%)
+    adv_time = evaluate_position_exit(base_pos, kdf, live_quote={"close": 10.10, "high": 10.20, "prev_close": 10.20}, today_str="2026-12-08")
+    assert adv_time["action_code"] == "TIME_STOP"
+
+    # A-share T+1 lock when bought today
+    adv_t0 = evaluate_position_exit({**base_pos, "buy_date": "2026-12-08"}, kdf, live_quote={"close": 10.80, "high": 10.90, "prev_close": 10.10}, today_str="2026-12-08")
+    assert adv_t0["is_t0_locked"] is True
+    assert "T+1锁仓" in adv_t0["action_label"]
+
+    # 2. Settlement engine (uses 5s sim_fill_price & excludes unfillable)
+    store = AccumulatorStore(tmp_path / "sprint3.db")
+    s1 = store.insert_intraday_signal(
+        date="2026-12-01", trigger_time="09:45:00", symbol="002261", name="拓维信息",
+        strategy_id="01_first_yin", tier="BUYABLE", color="RED", trigger_price=10.00,
+        has_surge=True, quadrant="-+",
+    )
+    store.update_signal_sim_fill(s1, 10.20, unfillable=False)
+
+    s2 = store.insert_intraday_signal(
+        date="2026-12-01", trigger_time="10:05:00", symbol="002261", name="拓维信息",
+        strategy_id="01_first_yin", tier="BUYABLE", color="GREEN", trigger_price=10.50,
+        has_surge=False, quadrant="--",
+    )
+    store.update_signal_sim_fill(s2, 11.00, unfillable=True)
+
+    settle_df = pd.DataFrame(
+        [
+            {"date": "2026-12-01", "high": 10.5, "low": 9.9, "close": 10.1},
+            {"date": "2026-12-02", "high": 11.2, "low": 10.1, "close": 11.22},  # T+1: (11.22-10.20)/10.20 = +10.0%
+            {"date": "2026-12-03", "high": 11.8, "low": 10.5, "close": 11.00},
+            {"date": "2026-12-04", "high": 12.24, "low": 10.6, "close": 11.73},  # T+3: +15.0%
+            {"date": "2026-12-05", "high": 11.9, "low": 10.0, "close": 11.20},
+            {"date": "2026-12-08", "high": 11.5, "low": 9.69, "close": 10.71},  # T+5: +5.0%, max_hi=12.24(+20%), min_lo=9.69(-5%)
+        ]
+    )
+    res = settle_pending_signals(store, lambda _sym: settle_df)
+    assert res["checked"] == 2
+    assert res["updated"] == 1
+    assert res["unfillable_skipped"] == 1
+    assert res["fully_settled"] == 2
+
+    all_sigs = store.get_all_signals(days=365)
+    sig_ok = [s for s in all_sigs if s["id"] == s1][0]
+    sig_unfill = [s for s in all_sigs if s["id"] == s2][0]
+    assert sig_ok["ret_t1"] == 10.0
+    assert sig_ok["ret_t3"] == 15.0
+    assert sig_ok["ret_t5"] == 5.0
+    assert sig_ok["max_gain_t5"] == 20.0
+    assert sig_ok["max_dd_t5"] == -5.0
+    assert sig_ok["settled"] is True
+    assert sig_unfill["settled"] is True
+    assert sig_unfill["ret_t1"] is None
+
+    # 3. 4D win-rate analytics & tuning advice
+    an = build_winrate_analytics(all_sigs, horizon="t3")
+    assert an["overall"]["count"] == 1
+    assert an["overall"]["unfillable_count"] == 1
+    assert an["overall"]["win_rate_pct"] == 100.0
+    assert an["tuning_advice"][0]["level"] == "INFO"  # < 10 samples -> accumulation notice
+
+    # Synthetic 12-sample batch triggers statistical RED vs GREEN & surge advice
+    synth = []
+    for i in range(6):
+        synth.append({"color": "RED", "has_surge": True, "quadrant": "-+", "tier": "BUYABLE", "unfillable": False, "ret_t3": 8.0, "max_gain_t5": 12.0, "max_dd_t5": -2.0})
+    for i in range(6):
+        synth.append({"color": "GREEN", "has_surge": False, "quadrant": "--", "tier": "OPTIONAL", "unfillable": False, "ret_t3": -4.0, "max_gain_t5": 2.0, "max_dd_t5": -7.0})
+    an_full = build_winrate_analytics(synth, horizon="t3")
+    assert an_full["overall"]["win_rate_pct"] == 50.0
+    titles = [a["title"] for a in an_full["tuning_advice"]]
+    assert any("红档胜率" in t for t in titles)
+    assert any("资金猛拉" in t for t in titles)
+    assert any("退潮冰点" in t for t in titles)
+
+
+def test_v2_sprint3_api_endpoints():
+    """Sprint 3 REST API lifecycle: open/list/close/delete position, run settlement, and fetch analytics."""
+    client = TestClient(app)
+
+    # Open position
+    r_open = client.post(
+        "/api/v2/positions",
+        json={"symbol": "600611", "name": "大众交通", "buy_price": 10.5, "buy_date": "2026-12-01", "stop_loss_pct": -7.5},
+    )
+    assert r_open.status_code == 200
+    pos_id = r_open.json()["id"]
+
+    try:
+        # List positions with sample source -> includes evaluated exit_advice
+        r_list = client.get("/api/v2/positions?source=sample")
+        assert r_list.status_code == 200
+        plist = r_list.json()
+        found = [p for p in plist["open_positions"] if p["id"] == pos_id]
+        assert len(found) == 1
+        assert "exit_advice" in found[0]
+        assert "action_code" in found[0]["exit_advice"]
+
+        # Close position
+        r_close = client.post(
+            f"/api/v2/positions/{pos_id}/close",
+            json={"close_price": 11.55, "close_reason": "测试止盈"},
+        )
+        assert r_close.status_code == 200
+
+        # Analytics & settlement endpoints
+        r_an = client.get("/api/v2/analytics?horizon=t3&days=90")
+        assert r_an.status_code == 200
+        an = r_an.json()
+        assert "overall" in an
+        assert "slices" in an
+        assert "by_color" in an["slices"]
+        assert "tuning_advice" in an
+
+        r_set = client.post("/api/v2/settlement/run")
+        assert r_set.status_code == 200
+        assert "checked" in r_set.json()
+    finally:
+        # Clean up test record from local DB
+        client.delete(f"/api/v2/positions/{pos_id}")
+
+
+
 
 
 

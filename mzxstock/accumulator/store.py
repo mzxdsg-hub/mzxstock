@@ -87,10 +87,22 @@ class AccumulatorStore:
                     ret_t1 REAL,
                     ret_t3 REAL,
                     ret_t5 REAL,
+                    max_gain_t5 REAL,
+                    max_dd_t5 REAL,
                     settled INTEGER NOT NULL DEFAULT 0
                 )
                 """
             )
+            # Safe migration for existing Sprint 1/2 SQLite databases
+            existing_cols = {
+                row[1]
+                for row in conn.execute("PRAGMA table_info(v2_intraday_signals)").fetchall()
+            }
+            if "max_gain_t5" not in existing_cols:
+                conn.execute("ALTER TABLE v2_intraday_signals ADD COLUMN max_gain_t5 REAL")
+            if "max_dd_t5" not in existing_cols:
+                conn.execute("ALTER TABLE v2_intraday_signals ADD COLUMN max_dd_t5 REAL")
+
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS v2_surge_events (
@@ -103,6 +115,31 @@ class AccumulatorStore:
                     speed_1m REAL NOT NULL,
                     vol_ratio_1m REAL NOT NULL,
                     surge_type TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS v2_positions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    symbol TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    strategy_id TEXT NOT NULL DEFAULT '01_first_yin',
+                    buy_date TEXT NOT NULL,
+                    buy_price REAL NOT NULL,
+                    stop_loss_pct REAL NOT NULL DEFAULT -7.5,
+                    max_hold_days INTEGER NOT NULL DEFAULT 5,
+                    signal_id INTEGER,
+                    color TEXT NOT NULL DEFAULT '',
+                    quadrant TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'OPEN',
+                    close_price REAL,
+                    close_date TEXT,
+                    close_reason TEXT,
+                    peak_price REAL,
+                    notes TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
                 )
                 """
             )
@@ -183,7 +220,13 @@ class AccumulatorStore:
             ).fetchone()[0]
             pool_rows = conn.execute("SELECT COUNT(*) FROM v2_daily_pool").fetchone()[0]
             signal_rows = conn.execute("SELECT COUNT(*) FROM v2_intraday_signals").fetchone()[0]
+            settled_rows = conn.execute(
+                "SELECT COUNT(*) FROM v2_intraday_signals WHERE settled = 1 AND unfillable = 0"
+            ).fetchone()[0]
             surge_rows = conn.execute("SELECT COUNT(*) FROM v2_surge_events").fetchone()[0]
+            open_pos_rows = conn.execute(
+                "SELECT COUNT(*) FROM v2_positions WHERE status = 'OPEN'"
+            ).fetchone()[0]
             recent_regimes = conn.execute(
                 """
                 SELECT date, quadrant, stock_score, capital_score
@@ -197,7 +240,9 @@ class AccumulatorStore:
             "regime_days": int(regime_days or 0),
             "pool_snapshots": int(pool_rows or 0),
             "intraday_signals": int(signal_rows or 0),
+            "settled_signals": int(settled_rows or 0),
             "surge_events": int(surge_rows or 0),
+            "open_positions": int(open_pos_rows or 0),
             "recent_regimes": [
                 {
                     "date": r[0],
@@ -391,4 +436,236 @@ class AccumulatorStore:
             }
             for r in rows
         ]
+
+    # ------------------------------------------------------------
+    # Sprint 3: T+1/T+3/T+5 Settlement & X3 Post-Buy Positions
+    # ------------------------------------------------------------
+    @staticmethod
+    def _row_to_signal(r: tuple) -> dict[str, Any]:
+        try:
+            rf = json.loads(r[13]) if r[13] else []
+        except Exception:
+            rf = []
+        return {
+            "id": r[0],
+            "date": r[1],
+            "trigger_time": r[2],
+            "symbol": r[3],
+            "name": r[4],
+            "strategy_id": r[5],
+            "tier": r[6],
+            "color": r[7],
+            "trigger_price": r[8],
+            "sim_fill_price": r[9],
+            "unfillable": bool(r[10]),
+            "has_surge": bool(r[11]),
+            "quadrant": r[12],
+            "risk_flags": rf,
+            "ret_t1": r[14],
+            "ret_t3": r[15],
+            "ret_t5": r[16],
+            "max_gain_t5": r[17],
+            "max_dd_t5": r[18],
+            "settled": bool(r[19]),
+        }
+
+    def get_unsettled_signals(self, limit: int = 400) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, date, trigger_time, symbol, name, strategy_id, tier, color,
+                       trigger_price, sim_fill_price, unfillable, has_surge, quadrant,
+                       risk_flags_json, ret_t1, ret_t3, ret_t5, max_gain_t5, max_dd_t5, settled
+                FROM v2_intraday_signals
+                WHERE settled = 0
+                ORDER BY date ASC, id ASC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [self._row_to_signal(r) for r in rows]
+
+    def update_signal_settlement(
+        self,
+        signal_id: int,
+        ret_t1: float | None,
+        ret_t3: float | None,
+        ret_t5: float | None,
+        max_gain_t5: float | None,
+        max_dd_t5: float | None,
+        settled: bool = False,
+    ) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE v2_intraday_signals
+                SET ret_t1 = ?, ret_t3 = ?, ret_t5 = ?, max_gain_t5 = ?, max_dd_t5 = ?, settled = ?
+                WHERE id = ?
+                """,
+                (ret_t1, ret_t3, ret_t5, max_gain_t5, max_dd_t5, 1 if settled else 0, signal_id),
+            )
+
+    def get_all_signals(self, days: int = 90, limit: int = 500) -> list[dict[str, Any]]:
+        cutoff = (datetime.now(_CST) - timedelta(days=max(1, days))).strftime("%Y-%m-%d")
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, date, trigger_time, symbol, name, strategy_id, tier, color,
+                       trigger_price, sim_fill_price, unfillable, has_surge, quadrant,
+                       risk_flags_json, ret_t1, ret_t3, ret_t5, max_gain_t5, max_dd_t5, settled
+                FROM v2_intraday_signals
+                WHERE date >= ?
+                ORDER BY date DESC, id DESC
+                LIMIT ?
+                """,
+                (cutoff, limit),
+            ).fetchall()
+        return [self._row_to_signal(r) for r in rows]
+
+    def open_position(
+        self,
+        *,
+        symbol: str,
+        name: str,
+        buy_price: float,
+        buy_date: str | None = None,
+        strategy_id: str = "01_first_yin",
+        stop_loss_pct: float = -7.5,
+        max_hold_days: int = 5,
+        signal_id: int | None = None,
+        color: str = "",
+        quadrant: str = "",
+        notes: str = "",
+    ) -> int:
+        now_cst = datetime.now(_CST)
+        b_date = (buy_date or now_cst.strftime("%Y-%m-%d"))[:10]
+        now_s = now_cst.strftime("%Y-%m-%d %H:%M:%S")
+        px = round(float(buy_price), 2)
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO v2_positions
+                    (symbol, name, strategy_id, buy_date, buy_price, stop_loss_pct, max_hold_days,
+                     signal_id, color, quadrant, status, peak_price, notes, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, ?, ?)
+                """,
+                (
+                    symbol,
+                    name or symbol,
+                    strategy_id,
+                    b_date,
+                    px,
+                    round(float(stop_loss_pct), 2),
+                    int(max_hold_days),
+                    signal_id,
+                    color,
+                    quadrant,
+                    px,
+                    notes.strip()[:200],
+                    now_s,
+                    now_s,
+                ),
+            )
+            return int(cur.lastrowid or 0)
+
+    def list_positions(self, status: str | None = None, limit: int = 80) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            if status:
+                rows = conn.execute(
+                    """
+                    SELECT id, symbol, name, strategy_id, buy_date, buy_price, stop_loss_pct,
+                           max_hold_days, signal_id, color, quadrant, status, close_price,
+                           close_date, close_reason, peak_price, notes, created_at, updated_at
+                    FROM v2_positions
+                    WHERE status = ?
+                    ORDER BY id DESC
+                    LIMIT ?
+                    """,
+                    (status, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT id, symbol, name, strategy_id, buy_date, buy_price, stop_loss_pct,
+                           max_hold_days, signal_id, color, quadrant, status, close_price,
+                           close_date, close_reason, peak_price, notes, created_at, updated_at
+                    FROM v2_positions
+                    ORDER BY CASE status WHEN 'OPEN' THEN 0 ELSE 1 END, id DESC
+                    LIMIT ?
+                    """,
+                    (limit,),
+                ).fetchall()
+        out = []
+        for r in rows:
+            buy_px = float(r[5] or 0.0)
+            close_px = float(r[12]) if r[12] is not None else None
+            realized_pnl = (
+                round((close_px - buy_px) / buy_px * 100.0, 2)
+                if close_px is not None and buy_px > 0
+                else None
+            )
+            out.append(
+                {
+                    "id": r[0],
+                    "symbol": r[1],
+                    "name": r[2],
+                    "strategy_id": r[3],
+                    "buy_date": r[4],
+                    "buy_price": buy_px,
+                    "stop_loss_pct": float(r[6]),
+                    "max_hold_days": int(r[7]),
+                    "signal_id": r[8],
+                    "color": r[9],
+                    "quadrant": r[10],
+                    "status": r[11],
+                    "close_price": close_px,
+                    "close_date": r[13],
+                    "close_reason": r[14],
+                    "peak_price": float(r[15]) if r[15] is not None else buy_px,
+                    "notes": r[16],
+                    "created_at": r[17],
+                    "updated_at": r[18],
+                    "realized_pnl_pct": realized_pnl,
+                }
+            )
+        return out
+
+    def update_position_peak(self, pos_id: int, peak_price: float) -> None:
+        now_s = datetime.now(_CST).strftime("%Y-%m-%d %H:%M:%S")
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE v2_positions
+                SET peak_price = MAX(COALESCE(peak_price, buy_price), ?), updated_at = ?
+                WHERE id = ? AND status = 'OPEN'
+                """,
+                (round(float(peak_price), 2), now_s, pos_id),
+            )
+
+    def close_position(
+        self,
+        pos_id: int,
+        close_price: float,
+        close_reason: str = "手动平仓",
+        close_date: str | None = None,
+    ) -> bool:
+        now_cst = datetime.now(_CST)
+        c_date = (close_date or now_cst.strftime("%Y-%m-%d"))[:10]
+        now_s = now_cst.strftime("%Y-%m-%d %H:%M:%S")
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE v2_positions
+                SET status = 'CLOSED', close_price = ?, close_date = ?, close_reason = ?, updated_at = ?
+                WHERE id = ? AND status = 'OPEN'
+                """,
+                (round(float(close_price), 2), c_date, close_reason.strip()[:120], now_s, pos_id),
+            )
+            return cur.rowcount > 0
+
+    def delete_position(self, pos_id: int) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM v2_positions WHERE id = ?", (pos_id,))
+            return cur.rowcount > 0
+
 
