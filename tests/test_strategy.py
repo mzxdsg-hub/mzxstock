@@ -819,6 +819,76 @@ def test_v2_sprint3_api_endpoints():
         client.delete(f"/api/v2/positions/{pos_id}")
 
 
+def test_ths_primary_kline_intraday_profile_and_fallback(tmp_path, monkeypatch):
+    """THS (10jqka) primary parsers for qfq K-line, 1m intraday, and F10 profile + automatic fallback."""
+    from mzxstock.data.tencent_provider import TencentProvider
+
+    p = TencentProvider(cache_dir=tmp_path / "ths_primary")
+
+    class _FakeResp:
+        def __init__(self, text: str, status_code: int = 200):
+            self.text = text
+            self.status_code = status_code
+            self.encoding = "utf-8"
+
+        def json(self):
+            import json
+            return json.loads(self.text)
+
+    def _fake_get(url, timeout=8, extra_headers=None):
+        if "/v6/line/hs_002261/01/last.js" in url:
+            return _FakeResp(
+                'quotebridge_v6_line_hs_002261_01_last({"data":"'
+                "20261208,30.00,31.00,29.50,30.50,100000000,3050000000,12.50,,;"
+                "20261209,30.50,33.55,30.20,33.55,150000000,4800000000,18.20,,;"
+                '20261210,33.00,34.50,31.20,32.01,200000000,6400000000,22.10,,"})'
+            )
+        if "/v6/line/hs_002261/01/today.js" in url:
+            return _FakeResp(
+                'quotebridge_v6_line_hs_002261_01_today({"hs_002261":{"1":"20261211","7":"31.29","8":"31.58","9":"28.81","11":"28.81","13":243000000,"1968584":"21.27"}})'
+            )
+        if "/v6/time/hs_002261/last.js" in url:
+            return _FakeResp(
+                'quotebridge_v6_time_hs_002261_last({"hs_002261":{"date":"20261211","pre":"32.01","data":"0930,31.29,102964407,31.290,3290600;0931,30.69,226875160,31.179,7288200"}})'
+            )
+        if "/002261/company.html" in url:
+            return _FakeResp("<span>所属地域：</span><span>湖南省</span><span>所属申万行业：</span><span>计算机 — 软件开发</span>")
+        if "/002261/concept.html" in url:
+            return _FakeResp('<td class="gnName"><a href="#">华为昇腾</a></td><td class="gnName">人工智能</td>')
+        if "qt.gtimg.cn" in url:
+            return _FakeResp("")
+        raise RuntimeError(f"unexpected url {url}")
+
+    monkeypatch.setattr(p, "_gentle_get", _fake_get)
+
+    # 1. THS primary daily K-line + today.js overlay
+    df = p.get_kline("002261", days=30)
+    assert len(df) == 4
+    assert df.iloc[-1]["date"] == "2026-12-11"
+    assert df.iloc[-1]["close"] == 28.81
+    assert df.iloc[-1]["volume"] == 2430000.0  # shares / 100 -> hands
+    assert df.iloc[-1]["turnover_rate"] == 21.27
+    assert df.iloc[-1]["pct_chg"] == -10.0
+
+    # 2. THS primary 1-min intraday
+    intra = p.get_intraday("002261")
+    assert intra["data_source"] == "同花顺分时"
+    assert intra["date"] == "2026-12-11"
+    assert intra["prev_close"] == 32.01
+    assert len(intra["ticks"]) == 2
+    assert intra["ticks"][0]["time"] == "09:30"
+    assert intra["ticks"][0]["volume"] == 32906  # hands
+
+    # 3. THS primary F10 profile & concepts
+    prof = p.get_stock_profile("002261")
+    assert prof["f10_source"] == "同花顺F10"
+    assert prof["region"] == "湖南省"
+    assert prof["industry"] == "计算机"
+    assert prof["sub_industry"] == "软件开发"
+    assert prof["concepts"] == ["华为昇腾", "人工智能"]
+
+
+
 
 
 

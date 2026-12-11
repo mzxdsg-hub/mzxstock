@@ -1050,6 +1050,7 @@ def api_v2_intraday_chart(symbol: str, source: Literal["live", "sample"] = "live
         "name": name,
         "date": trade_date,
         "prev_close": round(prev_close, 2),
+        "data_source": intraday.get("data_source", "内置样本" if source == "sample" else ""),
         "price_levels": price_levels,
         "ticks": ticks,
         "surges": merged_surges,

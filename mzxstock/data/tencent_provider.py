@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+import re
 import threading
 import time
 from typing import Optional
@@ -654,17 +655,133 @@ class TencentProvider:
             rows.append(live_row)
         return pd.DataFrame(rows)
 
+    @staticmethod
+    def _parse_ths_jsonp(text: str) -> dict:
+        """Extract JSON object from a Tonghuashun quotebridge_...({...}) JSONP payload."""
+        if not text:
+            return {}
+        m = re.search(r"\((\{.*\})\)\s*;?\s*$", text.strip(), re.S)
+        if not m:
+            start = text.find("{")
+            end = text.rfind("}")
+            if start < 0 or end <= start:
+                return {}
+            raw_json = text[start : end + 1]
+        else:
+            raw_json = m.group(1)
+        try:
+            obj = json.loads(raw_json)
+            return obj if isinstance(obj, dict) else {}
+        except Exception:
+            return {}
+
+    def _get_kline_ths(self, symbol: str, days: int = 60) -> pd.DataFrame:
+        """Fetch Tonghuashun pre-adjusted (qfq) daily OHLCV + turnover_rate (last.js + today.js)."""
+        code = self._clean_symbol(symbol)
+        ths_key = f"hs_{code}"
+        ths_headers = {"Referer": "https://stockpage.10jqka.com.cn/"}
+
+        r = self._gentle_get(
+            f"https://d.10jqka.com.cn/v6/line/{ths_key}/01/last.js",
+            timeout=8,
+            extra_headers=ths_headers,
+        )
+        obj = self._parse_ths_jsonp(r.text)
+        raw_data = str(obj.get("data") or "").strip()
+        if not raw_data:
+            return pd.DataFrame()
+
+        rows: list[dict] = []
+        # THS format: date(YYYYMMDD),open,high,low,close,volume(shares),amount(yuan),turnover_rate(%)
+        for chunk in raw_data.split(";"):
+            parts = chunk.split(",")
+            if len(parts) < 6 or len(parts[0]) < 8:
+                continue
+            try:
+                d_raw = parts[0].strip()
+                d_fmt = f"{d_raw[:4]}-{d_raw[4:6]}-{d_raw[6:8]}"
+                o = round(float(parts[1]), 2)
+                h = round(float(parts[2]), 2)
+                l = round(float(parts[3]), 2)
+                c = round(float(parts[4]), 2)
+                vol_hands = round(float(parts[5]) / 100.0, 2)
+                tr = round(float(parts[7]), 2) if len(parts) > 7 and parts[7] != "" else 0.0
+                if o <= 0 or c <= 0:
+                    continue
+                rows.append(
+                    {
+                        "date": d_fmt,
+                        "open": o,
+                        "close": c,
+                        "high": h,
+                        "low": l,
+                        "volume": vol_hands,
+                        "turnover_rate": tr,
+                    }
+                )
+            except Exception:
+                continue
+
+        if not rows:
+            return pd.DataFrame()
+
+        # Overlay today's live THS candle (today.js) so intraday / just-closed bar is always fresh
+        today_overlaid = False
+        try:
+            r_today = self._gentle_get(
+                f"https://d.10jqka.com.cn/v6/line/{ths_key}/01/today.js",
+                timeout=6,
+                extra_headers=ths_headers,
+            )
+            t_obj = self._parse_ths_jsonp(r_today.text).get(ths_key) or {}
+            t_raw = str(t_obj.get("1") or "").strip()
+            if len(t_raw) == 8:
+                t_date = f"{t_raw[:4]}-{t_raw[4:6]}-{t_raw[6:8]}"
+                t_open = round(float(t_obj.get("7") or 0.0), 2)
+                t_high = round(float(t_obj.get("8") or 0.0), 2)
+                t_low = round(float(t_obj.get("9") or 0.0), 2)
+                t_close = round(float(t_obj.get("11") or 0.0), 2)
+                t_vol_hands = round(float(t_obj.get("13") or 0.0) / 100.0, 2)
+                t_tr = round(float(t_obj.get("1968584") or 0.0), 2)
+                if t_open > 0 and t_close > 0:
+                    live_row = {
+                        "date": t_date,
+                        "open": t_open,
+                        "close": t_close,
+                        "high": t_high or max(t_open, t_close),
+                        "low": t_low or min(t_open, t_close),
+                        "volume": t_vol_hands,
+                        "turnover_rate": t_tr,
+                    }
+                    if rows[-1]["date"] == t_date:
+                        rows[-1] = live_row
+                    elif t_date > rows[-1]["date"]:
+                        rows.append(live_row)
+                    today_overlaid = True
+        except Exception:
+            pass
+
+        df = pd.DataFrame(rows)
+        if not today_overlaid:
+            try:
+                snap = self.get_realtime_quote(code)
+                df = self._overlay_live_quote_on_df(df, snap)
+            except Exception:
+                pass
+        df["pct_chg"] = (df["close"].pct_change().fillna(0.0) * 100.0).round(2)
+        return df.tail(days).reset_index(drop=True)
+
     def get_kline(self, symbol: str, days: int = 60) -> pd.DataFrame:
         """
         Fetch daily OHLCV K-line with 3-tier caching:
         1) In-memory + disk 10-min/post-close hot cache (unified per symbol)
         2) Persistent SQLite closed historical bars + tiny qt.gtimg.cn live overlay (zero history re-fetch!)
-        3) Upstream fallback (Tencent newfqkline -> Sohu hisHq [incl. BSE 920xxx] -> Yahoo Finance)
+        3) Upstream chain: Tonghuashun 10jqka qfq (primary) -> Tencent newfqkline -> Sohu hisHq -> Yahoo
         """
         code = self._clean_symbol(symbol)
         tx_code = self._to_tx_code(code)
         fetch_days = max(days, 90)
-        cache_key = f"kline_{tx_code}"
+        cache_key = f"kline_ths_{tx_code}"
 
         # Tier 1: Hot memory/disk cache (fresh within 10-min trading slot or locked after close)
         cached = self._read_cache(cache_key)
@@ -700,8 +817,21 @@ class TencentProvider:
 
         # Tier 3: Cold fetch from upstream (and persist closed bars to SQLite permanently)
         df = pd.DataFrame()
-        # 3a. Tencent newfqkline (supports SH/SZ/BJ 920xxx + turnover_rate; skips if 501 WAF active)
-        if time.monotonic() >= getattr(self, "_ifzq_blocked_until", 0.0):
+
+        # 3a. Tonghuashun (10jqka) pre-adjusted daily K-line + today.js (PRIMARY)
+        if time.monotonic() >= getattr(self, "_ths_blocked_until", 0.0):
+            try:
+                ths_df = self._get_kline_ths(code, days=fetch_days)
+                if len(ths_df) >= 3:
+                    df = ths_df
+            except requests.HTTPError as exc:
+                if exc.response is not None and exc.response.status_code in (403, 429, 501):
+                    self._ths_blocked_until = time.monotonic() + 600.0
+            except Exception:
+                pass
+
+        # 3b. Tencent newfqkline fallback (supports SH/SZ/BJ 920xxx + turnover_rate; skips if 501 WAF active)
+        if (df.empty or len(df) < 3) and time.monotonic() >= getattr(self, "_ifzq_blocked_until", 0.0):
             try:
                 url = (
                     "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get"
@@ -741,7 +871,7 @@ class TencentProvider:
             except Exception:
                 pass
 
-        # 3b. Sohu hisHq fallback (works on AWS for ALL SH/SZ/BJ 920xxx + includes turnover_rate)
+        # 3c. Sohu hisHq fallback (works on AWS for ALL SH/SZ/BJ 920xxx + includes turnover_rate)
         if df.empty or len(df) < 3:
             try:
                 sohu_df = self._get_kline_sohu(code, days=fetch_days)
@@ -750,7 +880,7 @@ class TencentProvider:
             except Exception:
                 pass
 
-        # 3c. Yahoo Finance fallback (SH/SZ)
+        # 3d. Yahoo Finance fallback (SH/SZ)
         if df.empty:
             try:
                 df = self._get_kline_yahoo(code, days=fetch_days)
@@ -773,13 +903,68 @@ class TencentProvider:
             pass
         return self._clean_symbol(symbol)
 
+    def _get_profile_ths(self, code: str) -> dict:
+        """Fetch Tonghuashun F10 company region, Shenwan industry, and concept tags (SH/SZ/BJ)."""
+        ths_headers = {"Referer": "https://basic.10jqka.com.cn/"}
+        industry = ""
+        sub_industry = ""
+        region = ""
+        concepts: list[str] = []
+
+        try:
+            rc = self._gentle_get(
+                f"https://basic.10jqka.com.cn/{code}/company.html",
+                timeout=6,
+                extra_headers=ths_headers,
+            )
+            rc.encoding = "gbk"
+            txt = rc.text
+            m_reg = re.search(r"所属地域.*?<span[^>]*>(.*?)</span>", txt, re.S)
+            if m_reg:
+                region = re.sub(r"<[^>]+>", "", m_reg.group(1)).strip()
+            m_ind = re.search(r"所属申万行业.*?<span[^>]*>(.*?)</span>", txt, re.S)
+            if m_ind:
+                raw_ind = re.sub(r"<[^>]+>", "", m_ind.group(1)).strip()
+                parts = [p.strip() for p in re.split(r"[—\-/]+", raw_ind) if p.strip()]
+                if parts:
+                    industry = parts[0]
+                    sub_industry = parts[-1] if len(parts) > 1 else parts[0]
+        except Exception:
+            pass
+
+        try:
+            rgn = self._gentle_get(
+                f"https://basic.10jqka.com.cn/{code}/concept.html",
+                timeout=6,
+                extra_headers=ths_headers,
+            )
+            rgn.encoding = "gbk"
+            for g in re.findall(
+                r'class="gnName"[^>]*>\s*(?:<a[^>]*>)?\s*([^<\n]+)', rgn.text
+            ):
+                bname = g.strip()
+                if bname and bname not in concepts:
+                    concepts.append(bname)
+                if len(concepts) >= 14:
+                    break
+        except Exception:
+            pass
+
+        return {
+            "industry": industry,
+            "sub_industry": sub_industry,
+            "region": region,
+            "concepts": concepts,
+            "f10_source": "同花顺F10" if (industry or concepts or region) else "",
+        }
+
     def get_stock_profile(self, symbol: str) -> dict:
-        """Fetch F10 industry, sub-industry, region, concept themes (24h cached) + live float market cap."""
+        """Fetch F10 industry, sub-industry, region, concept themes (THS primary, EastMoney fallback, 24h cached)."""
         code = self._clean_symbol(symbol)
         em_code = self._to_em_f10_code(code)
 
-        # Static F10 fields cached for 24 hours
-        f10_key = f"f10_{em_code}"
+        # Static F10 fields cached for 24 hours (v2 key prioritizes THS F10)
+        f10_key = f"f10_ths_{code}"
         f10_path = self._cache_path(f10_key)
         f10: Optional[dict] = None
         if f10_path.exists():
@@ -791,51 +976,65 @@ class TencentProvider:
                     f10 = None
 
         if f10 is None:
-            industry = ""
-            sub_industry = ""
-            region = ""
-            concepts: list[str] = []
-            try:
-                r1 = self._gentle_get(
-                    f"https://emweb.securities.eastmoney.com/PC_HSF10/CompanySurvey/PageAjax?code={em_code}",
-                    timeout=6,
-                )
-                jb_list = r1.json().get("jbzl") or []
-                if jb_list:
-                    jb = jb_list[0]
-                    em_ind = str(jb.get("EM2016") or "").strip()
-                    parts = [p.strip() for p in em_ind.split("-") if p.strip()]
-                    if parts:
-                        industry = parts[0]
-                        sub_industry = parts[-1] if len(parts) > 1 else parts[0]
-                    elif jb.get("INDUSTRYCSRC1"):
-                        csrc = str(jb["INDUSTRYCSRC1"]).split("-")
-                        industry = csrc[0].strip()
-                        sub_industry = csrc[-1].strip()
-                    region = str(jb.get("PROVINCE") or "").strip()
-            except Exception:
-                pass
+            # 1. Primary: Tonghuashun F10 (basic.10jqka.com.cn)
+            ths_f10 = self._get_profile_ths(code)
+            industry = ths_f10.get("industry", "")
+            sub_industry = ths_f10.get("sub_industry", "")
+            region = ths_f10.get("region", "")
+            concepts = list(ths_f10.get("concepts") or [])
+            f10_source = ths_f10.get("f10_source", "")
 
-            try:
-                r2 = self._gentle_get(
-                    f"https://emweb.securities.eastmoney.com/PC_HSF10/CoreConception/PageAjax?code={em_code}",
-                    timeout=6,
-                )
-                ssbk = r2.json().get("ssbk") or []
-                for item in ssbk:
-                    bname = str(item.get("BOARD_NAME") or "").strip()
-                    if bname and bname not in concepts:
-                        concepts.append(bname)
-                    if len(concepts) >= 14:
-                        break
-            except Exception:
-                pass
+            # 2. Fallback: EastMoney F10 for any missing fields
+            if not industry or not region:
+                try:
+                    r1 = self._gentle_get(
+                        f"https://emweb.securities.eastmoney.com/PC_HSF10/CompanySurvey/PageAjax?code={em_code}",
+                        timeout=6,
+                    )
+                    jb_list = r1.json().get("jbzl") or []
+                    if jb_list:
+                        jb = jb_list[0]
+                        if not industry:
+                            em_ind = str(jb.get("EM2016") or "").strip()
+                            parts = [p.strip() for p in em_ind.split("-") if p.strip()]
+                            if parts:
+                                industry = parts[0]
+                                sub_industry = parts[-1] if len(parts) > 1 else parts[0]
+                            elif jb.get("INDUSTRYCSRC1"):
+                                csrc = str(jb["INDUSTRYCSRC1"]).split("-")
+                                industry = csrc[0].strip()
+                                sub_industry = csrc[-1].strip()
+                        if not region:
+                            region = str(jb.get("PROVINCE") or "").strip()
+                        if not f10_source and (industry or region):
+                            f10_source = "东方财富F10(兜底)"
+                except Exception:
+                    pass
+
+            if not concepts:
+                try:
+                    r2 = self._gentle_get(
+                        f"https://emweb.securities.eastmoney.com/PC_HSF10/CoreConception/PageAjax?code={em_code}",
+                        timeout=6,
+                    )
+                    ssbk = r2.json().get("ssbk") or []
+                    for item in ssbk:
+                        bname = str(item.get("BOARD_NAME") or "").strip()
+                        if bname and bname not in concepts:
+                            concepts.append(bname)
+                        if len(concepts) >= 14:
+                            break
+                    if not f10_source and concepts:
+                        f10_source = "东方财富F10(兜底)"
+                except Exception:
+                    pass
 
             f10 = {
                 "industry": industry,
                 "sub_industry": sub_industry,
                 "region": region,
                 "concepts": concepts,
+                "f10_source": f10_source,
             }
             if industry or concepts or region:
                 self._write_cache(f10_key, f10)
@@ -852,21 +1051,94 @@ class TencentProvider:
             "sub_industry": f10.get("sub_industry", ""),
             "region": f10.get("region", ""),
             "concepts": f10.get("concepts", []),
+            "f10_source": f10.get("f10_source", ""),
             "float_mcap": snap.get("float_mcap", 0.0),
             "total_mcap": snap.get("total_mcap", 0.0),
             "turnover_rate": snap.get("turnover_rate", 0.0),
         }
 
+    def _get_intraday_ths(self, symbol: str) -> dict:
+        """Fetch real-time 1-minute intraday ticks from Tonghuashun (exact per-min volume, amount & VWAP)."""
+        code = self._clean_symbol(symbol)
+        ths_key = f"hs_{code}"
+        r = self._gentle_get(
+            f"https://d.10jqka.com.cn/v6/time/{ths_key}/last.js",
+            timeout=8,
+            extra_headers={"Referer": "https://stockpage.10jqka.com.cn/"},
+        )
+        info = self._parse_ths_jsonp(r.text).get(ths_key) or {}
+        raw_data = str(info.get("data") or "").strip()
+        if not raw_data:
+            return {"symbol": code, "date": "", "prev_close": 0.0, "ticks": []}
+
+        d_raw = str(info.get("date") or "").strip()
+        trade_date = f"{d_raw[:4]}-{d_raw[4:6]}-{d_raw[6:8]}" if len(d_raw) == 8 else d_raw
+        try:
+            prev_close = float(info.get("pre") or 0.0)
+        except Exception:
+            prev_close = 0.0
+
+        ticks: list[dict] = []
+        # THS intraday row: HHMM,price,bar_amount_yuan,avg_price,bar_volume_shares
+        for row in raw_data.split(";"):
+            parts = row.split(",")
+            if len(parts) < 5 or not parts[1]:
+                continue
+            try:
+                t_raw = parts[0].strip()
+                px = float(parts[1])
+                if px <= 0:
+                    continue
+                avg_px = float(parts[3]) if parts[3] else px
+                vol_hands = int(round(float(parts[4] or 0.0) / 100.0))
+                if prev_close <= 0:
+                    prev_close = px
+                t_fmt = f"{t_raw[:2]}:{t_raw[2:]}" if len(t_raw) == 4 else t_raw
+                ticks.append(
+                    {
+                        "time": t_fmt,
+                        "price": round(px, 2),
+                        "avg_price": round(avg_px, 2),
+                        "volume": max(0, vol_hands),
+                        "pct_chg": round((px - prev_close) / prev_close * 100.0, 2),
+                    }
+                )
+            except Exception:
+                continue
+
+        return {
+            "symbol": code,
+            "date": trade_date,
+            "prev_close": round(prev_close, 2),
+            "data_source": "同花顺分时",
+            "ticks": ticks,
+        }
+
     def get_intraday(self, symbol: str) -> dict:
-        """Fetch real-time 1-minute intraday ticks (Tencent primary, Yahoo Finance automatic fallback)."""
-        tx_code = self._to_tx_code(symbol)
-        cache_key = f"intraday_{tx_code}"
+        """Fetch real-time 1-minute intraday ticks (Tonghuashun primary -> Tencent -> Yahoo fallback)."""
+        code = self._clean_symbol(symbol)
+        tx_code = self._to_tx_code(code)
+        cache_key = f"intraday_ths_{tx_code}"
         cached = self._read_cache(cache_key, intraday=True)
         if isinstance(cached, dict) and cached.get("ticks"):
             return cached
 
-        result = {"symbol": self._clean_symbol(symbol), "date": "", "prev_close": 0.0, "ticks": []}
-        if time.monotonic() >= getattr(self, "_ifzq_blocked_until", 0.0):
+        result = {"symbol": code, "date": "", "prev_close": 0.0, "ticks": []}
+
+        # 1. Primary: Tonghuashun 1-minute intraday (exact per-min volume, amount & VWAP)
+        if time.monotonic() >= getattr(self, "_ths_blocked_until", 0.0):
+            try:
+                ths_res = self._get_intraday_ths(code)
+                if ths_res.get("ticks"):
+                    result = ths_res
+            except requests.HTTPError as exc:
+                if exc.response is not None and exc.response.status_code in (403, 429, 501):
+                    self._ths_blocked_until = time.monotonic() + 600.0
+            except Exception:
+                pass
+
+        # 2. Fallback 1: Tencent minute query
+        if not result.get("ticks") and time.monotonic() >= getattr(self, "_ifzq_blocked_until", 0.0):
             try:
                 url = f"https://proxy.finance.qq.com/ifzqgtimg/appstock/app/minute/query?code={tx_code}"
                 r = self._gentle_get(url, timeout=8)
@@ -908,9 +1180,10 @@ class TencentProvider:
                     )
                 if ticks:
                     result = {
-                        "symbol": self._clean_symbol(symbol),
+                        "symbol": code,
                         "date": trade_date,
                         "prev_close": round(prev_close, 2),
+                        "data_source": "腾讯分时(兜底)",
                         "ticks": ticks,
                     }
             except requests.HTTPError as exc:
@@ -919,9 +1192,13 @@ class TencentProvider:
             except Exception:
                 pass
 
+        # 3. Fallback 2: Yahoo Finance 1-minute intraday
         if not result.get("ticks"):
             try:
-                result = self._get_intraday_yahoo(symbol)
+                y_res = self._get_intraday_yahoo(code)
+                if y_res.get("ticks"):
+                    y_res["data_source"] = "Yahoo分时(兜底)"
+                    result = y_res
             except Exception:
                 pass
 
