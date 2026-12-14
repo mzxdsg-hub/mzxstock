@@ -48,7 +48,7 @@ from mzxstock.web.trainer import TRAINER_DAY_RE, TRAINER_SYM_RE, TrainerDataServ
 
 STATIC_DIR = Path(__file__).parent / "static"
 SYMBOL_RE = re.compile(r"^\d{6}$")
-BOARD_CODE_RE = re.compile(r"^pt\d{6,14}$")
+BOARD_CODE_RE = re.compile(r"^[A-Za-z]{1,6}\d{4,16}$")
 
 _sample_provider = SampleDataProvider()
 _tencent_provider = TencentProvider()
@@ -174,7 +174,7 @@ async def security_middleware(request: Request, call_next):
         "/api/v2/intraday/state",
         "/api/trainer/universe.js",
     }
-    if path.startswith("/api/") and path not in _rate_exempt:
+    if path.startswith("/api/") and path not in _rate_exempt and not path.endswith("/mini"):
         base_limit = int(os.getenv("MZXSTOCK_RATE_LIMIT_PER_MIN", "240"))
         is_trainer = path.startswith("/api/trainer/")
         limit = max(base_limit, 360) if is_trainer else base_limit
@@ -657,7 +657,7 @@ def api_sector_stocks(board_code: str, limit: int = 40):
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"拉取板块成分股失败: {exc}")
 
-    # Annotate quick single-day anomaly tag & approximate 3d placeholder without excessive K-line calls
+    # Annotate quick single-day anomaly tag & backfill pct_3d from local SQLite history (0ms!)
     enriched = []
     for s in stocks:
         flags = []
@@ -667,15 +667,172 @@ def api_sector_stocks(board_code: str, limit: int = 40):
             flags.append("高振幅异动")
         if s["turnover_rate"] >= 20.0:
             flags.append("高换手异动")
+        pct_3d = None
+        try:
+            hdf = _tencent_provider.history_store.get_final_bars(s["symbol"], limit=6)
+            if len(hdf) >= 4:
+                base_c = float(hdf.iloc[-4]["close"])
+                cur_c = float(s.get("close") or hdf.iloc[-1]["close"])
+                if base_c > 0 and cur_c > 0:
+                    pct_3d = round((cur_c - base_c) / base_c * 100.0, 2)
+        except Exception:
+            pct_3d = None
         enriched.append(
             {
                 **s,
-                "pct_3d": None,
+                "pct_3d": pct_3d,
                 "is_consecutive": False,
                 "anomaly_tag": " / ".join(flags) if flags else "正常",
             }
         )
     return {"board_code": code, "total": len(enriched), "items": enriched}
+
+
+@app.get("/api/stock/{symbol}/mini")
+def api_stock_mini(symbol: str, source: Literal["live", "sample"] = "live"):
+    """Compact payload for universal hover preview: today's intraday + 5-day K-line & turnover."""
+    code = symbol.strip()
+    if not SYMBOL_RE.fullmatch(code):
+        raise HTTPException(status_code=400, detail="股票代码格式无效，请输入6位数字A股代码")
+
+    if source == "sample":
+        kdf = _sample_provider.get_kline(code)
+        intra = _sample_provider.get_intraday(code)
+        name = code
+    else:
+        try:
+            kdf = _tencent_provider.get_kline(code, days=10)
+        except Exception:
+            kdf = _sample_provider.get_kline(code)
+        try:
+            intra = _tencent_provider.get_intraday(code)
+        except Exception:
+            intra = {"symbol": code, "date": "", "prev_close": 0.0, "ticks": []}
+        try:
+            name = _tencent_provider.get_stock_name(code)
+        except Exception:
+            name = code
+
+    kline5 = []
+    if kdf is not None and not kdf.empty:
+        tail = kdf.tail(5)
+        for _, row in tail.iterrows():
+            kline5.append(
+                {
+                    "date": str(row.get("date", ""))[:10],
+                    "open": round(float(row.get("open") or 0), 2),
+                    "high": round(float(row.get("high") or 0), 2),
+                    "low": round(float(row.get("low") or 0), 2),
+                    "close": round(float(row.get("close") or 0), 2),
+                    "volume": float(row.get("volume") or 0),
+                    "pct_chg": round(float(row.get("pct_chg") or 0), 2),
+                    "turnover_rate": round(float(row.get("turnover_rate") or 0), 2),
+                }
+            )
+    return {
+        "symbol": code,
+        "name": name,
+        "intraday": intra,
+        "kline5": kline5,
+    }
+
+
+@app.get("/api/stock/{symbol}/intraday-day")
+def api_stock_intraday_day(
+    symbol: str,
+    date: str,
+    source: Literal["live", "sample"] = "live",
+):
+    """Fetch real 1-min / 15-min intraday ticks for any clicked historical K-line date."""
+    code = symbol.strip()
+    dt = date.strip()[:10]
+    if not SYMBOL_RE.fullmatch(code):
+        raise HTTPException(status_code=400, detail="股票代码格式无效，请输入6位数字A股代码")
+    if not TRAINER_DAY_RE.fullmatch(dt):
+        raise HTTPException(status_code=400, detail="日期格式无效，需为 YYYY-MM-DD")
+
+    if source == "sample":
+        intra = _sample_provider.get_intraday(code)
+        return {**intra, "date": dt, "granularity": 1, "is_historical": True}
+
+    # Resolve prev_close & daily bar turnover for that exact date from K-line
+    prev_close = 0.0
+    day_turnover_rate = 0.0
+    try:
+        kdf = _tencent_provider.get_kline(code, days=90)
+        if kdf is not None and not kdf.empty:
+            dates_col = kdf["date"].astype(str).str.slice(0, 10).tolist()
+            if dt in dates_col:
+                idx = dates_col.index(dt)
+                day_turnover_rate = round(float(kdf.iloc[idx].get("turnover_rate") or 0.0), 2)
+                if idx > 0:
+                    prev_close = round(float(kdf.iloc[idx - 1]["close"]), 2)
+                else:
+                    prev_close = round(float(kdf.iloc[idx]["open"]), 2)
+    except Exception:
+        pass
+
+    # If requesting latest live day, use get_intraday directly
+    live_intra = _tencent_provider.get_intraday(code)
+    if live_intra.get("date") == dt and live_intra.get("ticks"):
+        return {
+            **live_intra,
+            "turnover_rate": day_turnover_rate,
+            "granularity": 1,
+            "is_historical": False,
+        }
+
+    # Otherwise fetch historical 1-min (period=61) -> 15-min (period=41) via THS annual pack
+    tx_sym = _tencent_provider._to_tx_code(code)
+    gran = 1
+    raw_bars = _trainer_service.get_ths_intraday_day(tx_sym, dt, period=61).get("bars") or []
+    if len(raw_bars) < 20:
+        b15 = _trainer_service.get_ths_intraday_day(tx_sym, dt, period=41).get("bars") or []
+        if len(b15) >= 8:
+            raw_bars = b15
+            gran = 15
+    if not raw_bars:
+        for sc in (1, 5, 15):
+            sm = _trainer_service.get_sina_min(tx_sym, scale=sc).get("days", {}).get(dt) or []
+            if len(sm) >= 8:
+                raw_bars = sm
+                gran = sc
+                break
+
+    ticks: list[dict] = []
+    cum_pv = 0.0
+    cum_v = 0.0
+    for b in raw_bars:
+        mm = int(b[0])
+        px = round(float(b[4]), 2)
+        vol_hands = int(round(float(b[5]) / 100.0))
+        if prev_close <= 0:
+            prev_close = round(float(b[1]), 2) or px
+        cum_pv += px * max(1.0, float(vol_hands))
+        cum_v += max(1.0, float(vol_hands))
+        avg_px = round(cum_pv / cum_v, 2)
+        ticks.append(
+            {
+                "time": f"{mm // 60:02d}:{mm % 60:02d}",
+                "price": px,
+                "avg_price": avg_px,
+                "volume": max(0, vol_hands),
+                "pct_chg": round((px - prev_close) / prev_close * 100.0, 2) if prev_close > 0 else 0.0,
+            }
+        )
+
+    surges = detect_surges_from_intraday_ticks(ticks, prev_close) if gran == 1 else []
+    return {
+        "symbol": code,
+        "date": dt,
+        "prev_close": round(prev_close, 2),
+        "turnover_rate": day_turnover_rate,
+        "granularity": gran,
+        "data_source": f"同花顺历史{gran}分钟分时" if ticks else "暂无该日分时",
+        "is_historical": True,
+        "ticks": ticks,
+        "surges": surges,
+    }
 
 
 # ============================================================

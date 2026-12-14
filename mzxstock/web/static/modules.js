@@ -126,13 +126,13 @@
               </div>
             </td>
             <td>${sparkSVG(x.sparkline)}</td>
-            <td>${fmtPct(x.pct_chg)}</td>
+            <td class="hover-cell" data-hover-sym="${escHtml(x.symbol)}" data-hover-name="${escHtml(x.name)}" data-hover-kind="intraday">${fmtPct(x.pct_chg)}</td>
             <td>${fmtPct(x.speed)}</td>
             <td>${x.amplitude_pct.toFixed(2)}%</td>
-            <td>${x.turnover_rate.toFixed(2)}%</td>
-            <td>${fmtPct(x.pct_3d)}</td>
-            <td>${fmtPct(x.pct_5d)}</td>
-            <td>${fmtPct(x.pct_10d)}</td>
+            <td class="hover-cell" data-hover-sym="${escHtml(x.symbol)}" data-hover-name="${escHtml(x.name)}" data-hover-kind="turnover5">${x.turnover_rate.toFixed(2)}%</td>
+            <td class="hover-cell" data-hover-sym="${escHtml(x.symbol)}" data-hover-name="${escHtml(x.name)}" data-hover-kind="kline5">${fmtPct(x.pct_3d)}</td>
+            <td class="hover-cell" data-hover-sym="${escHtml(x.symbol)}" data-hover-name="${escHtml(x.name)}" data-hover-kind="kline5">${fmtPct(x.pct_5d)}</td>
+            <td class="hover-cell" data-hover-sym="${escHtml(x.symbol)}" data-hover-name="${escHtml(x.name)}" data-hover-kind="kline5">${fmtPct(x.pct_10d)}</td>
             <td>${statusTag} <span class="text-amber">${escHtml(gapStr)}</span></td>
             <td>${consecStr}</td>
             <td class="muted">${escHtml(x.industry)}</td>
@@ -226,7 +226,7 @@
             <td>${fmtOptPct(s.pct_yest)}</td>
             <td class="muted">${escHtml(s.up_ratio)}</td>
             <td>${fmtYi(s.main_net_inflow_yi)}</td>
-            <td><span class="stock-name">${escHtml(s.leader_name || "--")}</span> ${s.leader_name ? fmtPct(s.leader_pct) : ""}</td>
+            <td ${s.leader_code ? `class="hover-cell" data-hover-sym="${escHtml(s.leader_code)}" data-hover-name="${escHtml(s.leader_name || s.leader_code)}" data-hover-kind="intraday"` : ""}><span class="stock-name">${escHtml(s.leader_name || "--")}</span> ${s.leader_name ? fmtPct(s.leader_pct) : ""}</td>
           </tr>
         `;
       })
@@ -261,15 +261,15 @@
               <span class="stock-code">${escHtml(st.symbol)}</span>
             </div>
           </td>
-          <td>${fmtPct(st.pct_chg)}</td>
+          <td class="hover-cell" data-hover-sym="${escHtml(st.symbol)}" data-hover-name="${escHtml(st.name)}" data-hover-kind="intraday">${fmtPct(st.pct_chg)}</td>
           <td>${st.close.toFixed(2)}</td>
           <td>${fmtPct(st.speed)}</td>
           <td>${fmtYi(st.main_net_inflow_yi)}</td>
           <td>${st.amplitude_pct.toFixed(2)}%</td>
-          <td>${st.turnover_rate.toFixed(2)}%</td>
+          <td class="hover-cell" data-hover-sym="${escHtml(st.symbol)}" data-hover-name="${escHtml(st.name)}" data-hover-kind="turnover5">${st.turnover_rate.toFixed(2)}%</td>
           <td>${st.float_mcap > 0 ? st.float_mcap.toFixed(1) + "亿" : "--"}</td>
-          <td>${fmtOptPct(st.pct_3d)}</td>
-          <td>${fmtPct(st.pct_5d)}</td>
+          <td class="hover-cell" data-hover-sym="${escHtml(st.symbol)}" data-hover-name="${escHtml(st.name)}" data-hover-kind="kline5">${fmtOptPct(st.pct_3d)}</td>
+          <td class="hover-cell" data-hover-sym="${escHtml(st.symbol)}" data-hover-name="${escHtml(st.name)}" data-hover-kind="kline5">${fmtPct(st.pct_5d)}</td>
           <td class="muted">${st.is_limit_up ? '<span class="text-up">涨停</span>' : "否"}</td>
           <td>${st.anomaly_tag !== "正常" ? `<span class="badge badge-buy">${escHtml(st.anomaly_tag)}</span>` : '<span class="muted">正常</span>'}</td>
         </tr>
@@ -421,10 +421,10 @@
             </div>
           </td>
           <td>${fmtYi(st[valKey])}</td>
-          <td>${fmtPct(st.pct_chg)}</td>
+          <td class="hover-cell" data-hover-sym="${escHtml(st.symbol)}" data-hover-name="${escHtml(st.name)}" data-hover-kind="intraday">${fmtPct(st.pct_chg)}</td>
           <td>${st.amplitude_pct.toFixed(2)}%</td>
-          <td>${st.turnover_rate.toFixed(2)}%</td>
-          <td>${fmtPct(st.pct_5d)} / ${fmtPct(st.pct_10d)}</td>
+          <td class="hover-cell" data-hover-sym="${escHtml(st.symbol)}" data-hover-name="${escHtml(st.name)}" data-hover-kind="turnover5">${st.turnover_rate.toFixed(2)}%</td>
+          <td class="hover-cell" data-hover-sym="${escHtml(st.symbol)}" data-hover-name="${escHtml(st.name)}" data-hover-kind="kline5">${fmtPct(st.pct_5d)} / ${fmtPct(st.pct_10d)}</td>
           <td>${st.float_mcap > 0 ? st.float_mcap.toFixed(1) + "亿" : "--"}</td>
           <td>${st.close.toFixed(2)}</td>
         </tr>
@@ -469,14 +469,14 @@
           </td>
           <td>${sparkSVG(x.sparkline)}</td>
           <td><span class="badge badge-strong">${x.window_days}天${x.boards_in_window}板</span></td>
-          <td>${fmtPct(x.pct_chg)}</td>
+          <td class="hover-cell" data-hover-sym="${escHtml(x.symbol)}" data-hover-name="${escHtml(x.name)}" data-hover-kind="intraday">${fmtPct(x.pct_chg)}</td>
           <td>${fmtPct(x.speed)}</td>
           <td>${x.amplitude_pct.toFixed(2)}%</td>
-          <td>${x.turnover_rate.toFixed(2)}%</td>
-          <td>${fmtPct(x.pct_3d)}</td>
-          <td>${fmtPct(x.pct_5d)}</td>
-          <td>${fmtPct(x.pct_10d)}</td>
-          <td>${fmtPct(x.pct_20d)}</td>
+          <td class="hover-cell" data-hover-sym="${escHtml(x.symbol)}" data-hover-name="${escHtml(x.name)}" data-hover-kind="turnover5">${x.turnover_rate.toFixed(2)}%</td>
+          <td class="hover-cell" data-hover-sym="${escHtml(x.symbol)}" data-hover-name="${escHtml(x.name)}" data-hover-kind="kline5">${fmtPct(x.pct_3d)}</td>
+          <td class="hover-cell" data-hover-sym="${escHtml(x.symbol)}" data-hover-name="${escHtml(x.name)}" data-hover-kind="kline5">${fmtPct(x.pct_5d)}</td>
+          <td class="hover-cell" data-hover-sym="${escHtml(x.symbol)}" data-hover-name="${escHtml(x.name)}" data-hover-kind="kline5">${fmtPct(x.pct_10d)}</td>
+          <td class="hover-cell" data-hover-sym="${escHtml(x.symbol)}" data-hover-name="${escHtml(x.name)}" data-hover-kind="kline5">${fmtPct(x.pct_20d)}</td>
           <td>${x.is_consecutive ? `<span class="text-up">${x.consecutive_days}连板</span>` : '<span class="muted">断板</span>'}</td>
           <td class="muted">${escHtml(x.industry)}</td>
           <td class="${x.reason_placeholder && x.reason_placeholder !== "待接入归因" ? "reason-cell" : "muted"}" title="${escHtml(x.reason_placeholder)}">${escHtml(x.reason_placeholder)}</td>
@@ -588,11 +588,11 @@
             </div>
           </td>
           <td>${x.close.toFixed(2)}</td>
-          <td>${fmtPct(x.pct_chg)}</td>
+          <td class="hover-cell" data-hover-sym="${escHtml(x.symbol)}" data-hover-name="${escHtml(x.name)}" data-hover-kind="intraday">${fmtPct(x.pct_chg)}</td>
           <td>${fmtPct(x.speed)}</td>
           <td>${x.amplitude_pct.toFixed(2)}%</td>
-          <td>${x.turnover_rate.toFixed(2)}%</td>
-          <td>${fmtPct(x.pct_5d)}</td>
+          <td class="hover-cell" data-hover-sym="${escHtml(x.symbol)}" data-hover-name="${escHtml(x.name)}" data-hover-kind="turnover5">${x.turnover_rate.toFixed(2)}%</td>
+          <td class="hover-cell" data-hover-sym="${escHtml(x.symbol)}" data-hover-name="${escHtml(x.name)}" data-hover-kind="kline5">${fmtPct(x.pct_5d)}</td>
           <td>${x.float_mcap.toFixed(1)}亿</td>
           <td>${fmtYi(x.main_net_inflow_yi)}</td>
           <td>${x.sector_hot_ok ? '<span class="badge badge-strong">达标</span>' : '<span class="badge badge-watch">偏弱</span>'}</td>

@@ -1298,10 +1298,34 @@ class TencentProvider:
         except Exception:
             return default
 
+    def _load_sector_daily_history(self) -> dict[str, dict[str, float]]:
+        p = self.cache_dir / "sector_daily_history.json"
+        if p.exists():
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+            except Exception:
+                pass
+        return {}
+
+    def _save_sector_daily_history(self, hist: dict[str, dict[str, float]]) -> None:
+        p = self.cache_dir / "sector_daily_history.json"
+        # Keep only the latest 12 trading days per board to keep file tiny
+        trimmed = {}
+        for code, dm in hist.items():
+            if isinstance(dm, dict):
+                keys = sorted(dm.keys())[-12:]
+                trimmed[code] = {k: dm[k] for k in keys}
+        try:
+            p.write_text(json.dumps(trimmed, ensure_ascii=False), encoding="utf-8")
+        except Exception:
+            pass
+
     def get_sector_rank(self, board_type: str = "hy2", count: int = 28) -> list[dict]:
-        """Fetch top-N hot industries (hy2) or concepts (gn) sorted by real-time pct_chg."""
+        """Fetch top-N hot industries (hy2) or concepts (gn) sorted by real-time pct_chg, with pct_yest/pct_3d/pct_5d."""
         btype = "gn" if board_type == "gn" else "hy2"
-        cache_key = f"sector_rank_{btype}_{count}"
+        cache_key = f"sector_rank_v2_{btype}_{count}"
         cached = self._read_cache(cache_key, intraday=True)
         if isinstance(cached, list) and cached:
             return cached
@@ -1315,32 +1339,81 @@ class TencentProvider:
         if payload.get("code") != 0:
             raise RuntimeError(f"Tencent sector rank error: {payload.get('msg')}")
 
+        today_str = datetime.now(_CST).strftime("%Y-%m-%d")
+        sec_hist = self._load_sector_daily_history()
+        hist_dirty = False
+
         items = []
         for idx, row in enumerate(payload.get("data", {}).get("rank_list") or []):
             lzg = row.get("lzg") or {}
+            bcode = str(row.get("code") or "")
             zgb = str(row.get("zgb") or "--")
             zdf = round(self._parse_float(row.get("zdf")), 2)
-            zdf_d5 = round(self._parse_float(row.get("zdf_d5")), 2)
-            zdf_d20 = round(self._parse_float(row.get("zdf_d20")), 2)
+
+            raw_d5 = row.get("zdf_d5") if row.get("zdf_d5") not in (None, "") else row.get("zf_5d")
+            raw_d3 = row.get("zdf_d3") if row.get("zdf_d3") not in (None, "") else row.get("zf_3d")
+            raw_yest = row.get("zdf_yest") if row.get("zdf_yest") not in (None, "") else row.get("pre_zdf")
+
+            pct_5d: Optional[float] = round(self._parse_float(raw_d5), 2) if raw_d5 not in (None, "") else None
+            pct_3d: Optional[float] = round(self._parse_float(raw_d3), 2) if raw_d3 not in (None, "") else None
+            pct_yest: Optional[float] = round(self._parse_float(raw_yest), 2) if raw_yest not in (None, "") else None
+
+            if bcode:
+                bmap = sec_hist.setdefault(bcode, {})
+                if bmap.get(today_str) != zdf:
+                    bmap[today_str] = zdf
+                    hist_dirty = True
+                prev_dates = sorted(d for d in bmap.keys() if d < today_str)
+                if pct_yest is None and prev_dates:
+                    pct_yest = round(float(bmap[prev_dates[-1]]), 2)
+                if pct_3d is None and len(prev_dates) >= 2:
+                    prod = (1.0 + zdf / 100.0) * (1.0 + float(bmap[prev_dates[-1]]) / 100.0) * (1.0 + float(bmap[prev_dates[-2]]) / 100.0)
+                    pct_3d = round((prod - 1.0) * 100.0, 2)
+                if pct_5d is None and len(prev_dates) >= 4:
+                    prod = 1.0 + zdf / 100.0
+                    for pdt in prev_dates[-4:]:
+                        prod *= 1.0 + float(bmap[pdt]) / 100.0
+                    pct_5d = round((prod - 1.0) * 100.0, 2)
+
+            leader_code = self._clean_symbol(lzg.get("code") or "") if lzg.get("code") else ""
+            # Cold-start backfill: if local board history has <3 days, derive reference from leader K-line in SQLite/THS
+            if (pct_yest is None or pct_3d is None or pct_5d is None) and leader_code:
+                try:
+                    ldf = self.history_store.get_final_bars(leader_code, limit=8)
+                    if len(ldf) < 6 and idx < 15:
+                        ldf = self.get_kline(leader_code, days=10)
+                    if len(ldf) >= 6:
+                        closes = [float(x) for x in ldf["close"].tolist()]
+                        if pct_yest is None and len(closes) >= 3 and closes[-3] > 0:
+                            pct_yest = round((closes[-2] - closes[-3]) / closes[-3] * 100.0, 2)
+                        if pct_3d is None and len(closes) >= 4 and closes[-4] > 0:
+                            pct_3d = round((closes[-1] - closes[-4]) / closes[-4] * 100.0, 2)
+                        if pct_5d is None and len(closes) >= 6 and closes[-6] > 0:
+                            pct_5d = round((closes[-1] - closes[-6]) / closes[-6] * 100.0, 2)
+                except Exception:
+                    pass
+
             zljlr_yi = round(self._parse_float(row.get("zljlr")) / 10000.0, 2)
             items.append(
                 {
                     "rank": idx + 1,
-                    "code": str(row.get("code") or ""),
+                    "code": bcode,
                     "name": str(row.get("name") or ""),
                     "pct_chg": zdf,
                     "speed": round(self._parse_float(row.get("speed")), 2),
-                    "pct_3d": None,  # 腾讯板块榜单暂不直出3日/昨日，前端展示占位或衍生
-                    "pct_5d": zdf_d5,
-                    "pct_yest": None,
+                    "pct_3d": pct_3d,
+                    "pct_5d": pct_5d,
+                    "pct_yest": pct_yest,
                     "up_ratio": zgb,  # 上涨家数/总家数
                     "turnover_rate": round(self._parse_float(row.get("hsl")), 2),
                     "main_net_inflow_yi": zljlr_yi,
                     "leader_name": str(lzg.get("name") or ""),
-                    "leader_code": self._clean_symbol(lzg.get("code") or "") if lzg.get("code") else "",
+                    "leader_code": leader_code,
                     "leader_pct": round(self._parse_float(lzg.get("zdf")), 2),
                 }
             )
+        if hist_dirty:
+            self._save_sector_daily_history(sec_hist)
         self._write_cache(cache_key, items)
         return items
 

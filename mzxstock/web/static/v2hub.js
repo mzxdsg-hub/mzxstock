@@ -230,7 +230,7 @@
                 </td>
                 <td>${consecStr}</td>
                 <td><strong>${scoreStr}</strong></td>
-                <td>${fmtPct(livePct)} <span class="muted">(${Number(livePx).toFixed(2)})</span></td>
+                <td class="hover-cell" data-hover-sym="${escHtml(c.symbol)}" data-hover-name="${escHtml(c.name)}" data-hover-kind="intraday">${fmtPct(livePct)} <span class="muted">(${Number(livePx).toFixed(2)})</span></td>
                 <td>${priceBandsHtml(c)}</td>
                 <td>${riskBadgeHtml(c)}</td>
                 <td class="muted" title="${escHtml(sellTip)}">

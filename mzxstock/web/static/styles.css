@@ -2399,3 +2399,54 @@ tr.rank-changed {
     min-height: 600px;
   }
 }
+
+/* ============================================================
+   PACKAGE A: Universal Hover Mini-Chart Preview Popover
+   ============================================================ */
+.hover-cell {
+  cursor: zoom-in;
+  text-decoration: underline dotted rgba(148, 163, 184, 0.35);
+  text-underline-offset: 3px;
+}
+
+.hover-cell:hover {
+  background: rgba(245, 158, 11, 0.08);
+}
+
+.mzx-hover-preview {
+  position: fixed;
+  z-index: 120;
+  width: 306px;
+  background: #131a27;
+  border: 1px solid rgba(245, 158, 11, 0.55);
+  border-radius: 8px;
+  padding: 9px 10px;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.62);
+  pointer-events: auto;
+}
+
+.mzx-hp-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 12px;
+  margin-bottom: 6px;
+}
+
+.mzx-hp-head strong {
+  color: var(--amber);
+}
+
+.mzx-hp-canvas-wrap {
+  background: var(--bg-root);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  overflow: hidden;
+  line-height: 0;
+}
+
+.mzx-hp-foot {
+  margin-top: 6px;
+  font-size: 11px;
+  line-height: 1.4;
+}

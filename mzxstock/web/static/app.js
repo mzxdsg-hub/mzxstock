@@ -236,7 +236,7 @@ function renderScanTable() {
           <td class="${sig && sig.buy_day_num ? "text-amber" : "muted"}">${bday}</td>
           <td>${score}</td>
           <td>${pos}</td>
-          <td>${fmtPct(item.latest_pct_chg)}</td>
+          <td class="hover-cell" data-hover-sym="${escHtml(item.symbol)}" data-hover-name="${escHtml(item.name)}" data-hover-kind="intraday">${fmtPct(item.latest_pct_chg)}</td>
         </tr>
       `;
     })
@@ -375,6 +375,8 @@ function getClientCacheSlot() {
 function renderStockDetailPayload(payload, fromClientCache = false) {
   state.detailPayload = payload;
   state.hoverIdx = -1;
+  state.clickedBarDate = null;
+  state.histIntraday = null;
   if (payload.notice) showNotice(payload.notice);
 
   const a = payload.analysis;
@@ -682,6 +684,21 @@ function renderKlineChart() {
     ctx.fillText(bars[i].date.slice(5), xAt(i), h - 6);
   }
 
+  // Clicked historical day highlight band
+  if (state.clickedBarDate) {
+    const ci = bars.findIndex((b) => b.date === state.clickedBarDate);
+    if (ci >= 0) {
+      const cx = xAt(ci);
+      ctx.save();
+      ctx.fillStyle = "rgba(245, 158, 11, 0.14)";
+      ctx.fillRect(cx - slotW / 2, padT, slotW, h - padT - padB);
+      ctx.strokeStyle = "rgba(245, 158, 11, 0.7)";
+      ctx.lineWidth = 1;
+      ctx.strokeRect(cx - slotW / 2, padT, slotW, h - padT - padB);
+      ctx.restore();
+    }
+  }
+
   // Hover crosshair
   if (state.hoverIdx >= 0 && state.hoverIdx < bars.length) {
     const hx = xAt(state.hoverIdx);
@@ -699,29 +716,74 @@ function renderKlineChart() {
   }
 }
 
+async function loadHistoricalIntraday(symbol, dateStr) {
+  if (!symbol || !dateStr) return;
+  state.clickedBarDate = dateStr;
+  renderKlineChart();
+  $("intraday-title").textContent = `历史分时 (${dateStr}) · 加载中...`;
+  $("intraday-sub").textContent = "拉取该日分时K线与换手...";
+  try {
+    const src = state.source === "sample" ? "sample" : "live";
+    const res = await fetch(
+      `/api/stock/${encodeURIComponent(symbol)}/intraday-day?date=${encodeURIComponent(dateStr)}&source=${src}`
+    );
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    if (state.clickedBarDate !== dateStr) return;
+    state.histIntraday = data;
+    renderIntradayChart();
+  } catch (err) {
+    $("intraday-sub").textContent = `历史分时加载失败：${err.message}`;
+  }
+}
+
 /* ============================================================
    INTRADAY (分时图) CANVAS RENDERER
    ============================================================ */
 function renderIntradayChart() {
   const canvas = $("intraday-canvas");
-  const intra = state.detailPayload?.intraday;
+  const isHist = Boolean(state.histIntraday);
+  const intra = state.histIntraday || state.detailPayload?.intraday;
   const ticks = intra?.ticks || [];
   const { ctx, w, h } = setupCanvas(canvas);
   ctx.clearRect(0, 0, w, h);
 
   if (!ticks.length) {
-    $("intraday-title").textContent = "分时走势";
-    $("intraday-sub").textContent = "暂无分时数据";
+    $("intraday-title").textContent = isHist ? `历史分时 (${intra?.date || ""})` : "分时走势";
+    $("intraday-sub").innerHTML = isHist
+      ? `暂无该日分时数据 · <a href="#" id="btn-back-today-intra" class="text-amber">返回今日分时</a>`
+      : "暂无分时数据（点击日K柱可查历史分时）";
+    $("btn-back-today-intra")?.addEventListener("click", (e) => {
+      e.preventDefault();
+      state.histIntraday = null;
+      state.clickedBarDate = null;
+      renderKlineChart();
+      renderIntradayChart();
+    });
     ctx.fillStyle = "#64748b";
     ctx.font = '12px "PingFang SC", sans-serif';
     ctx.textAlign = "center";
-    ctx.fillText("暂无当日分时数据", w / 2, h / 2);
+    ctx.fillText(isHist ? "该历史交易日暂无分钟分时数据" : "暂无当日分时数据", w / 2, h / 2);
     return;
   }
 
   const sig = state.detailPayload?.analysis?.signal;
-  $("intraday-title").textContent = sig?.buy_date === intra.date ? `B点分时 (${intra.date})` : `分时走势 (${intra.date})`;
-  $("intraday-sub").textContent = `昨收 ${intra.prev_close.toFixed(2)}`;
+  if (isHist) {
+    const trStr = intra.turnover_rate > 0 ? ` · 换手 ${Number(intra.turnover_rate).toFixed(2)}%` : "";
+    const granStr = intra.granularity ? `${intra.granularity}分` : "";
+    $("intraday-title").textContent = `历史分时 (${intra.date}) ${granStr}`;
+    $("intraday-sub").innerHTML = `昨收 ${Number(intra.prev_close || 0).toFixed(2)}${trStr} · <a href="#" id="btn-back-today-intra" class="text-amber">返回今日分时</a>`;
+    $("btn-back-today-intra")?.addEventListener("click", (e) => {
+      e.preventDefault();
+      state.histIntraday = null;
+      state.clickedBarDate = null;
+      renderKlineChart();
+      renderIntradayChart();
+    });
+  } else {
+    $("intraday-title").textContent = sig?.buy_date === intra.date ? `B点分时 (${intra.date})` : `分时走势 (${intra.date})`;
+    $("intraday-sub").textContent = `昨收 ${intra.prev_close.toFixed(2)} · 点击左侧任意日K看该日分时`;
+  }
 
   const padL = 44;
   const padR = 10;
@@ -1177,6 +1239,23 @@ function initEvents() {
   kCanvas.addEventListener("mouseleave", () => {
     state.hoverIdx = -1;
     renderKlineChart();
+  });
+  kCanvas.style.cursor = "pointer";
+  kCanvas.addEventListener("click", (e) => {
+    if (!state.detailPayload?.bars?.length) return;
+    const rect = kCanvas.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const padL = 52;
+    const padR = 14;
+    const plotW = rect.width - padL - padR;
+    const allBars = state.detailPayload.bars;
+    const visible = allBars.slice(-42);
+    const idx = Math.floor(((x - padL) / plotW) * visible.length);
+    if (idx >= 0 && idx < visible.length) {
+      const sym = state.detailPayload.analysis?.symbol;
+      const dt = visible[idx].date;
+      if (sym && dt) loadHistoricalIntraday(sym, dt);
+    }
   });
 
   window.addEventListener("resize", () => {
