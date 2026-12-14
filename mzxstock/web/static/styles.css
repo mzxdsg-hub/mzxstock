@@ -2696,3 +2696,33 @@ tr.rank-changed {
 .hold-sug-item:hover {
   background: rgba(245, 158, 11, 0.14);
 }
+
+/* Package C: 10-Model Voting Strip */
+.v2-models-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.v2-model-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  background: var(--bg-root);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+}
+
+.v2-model-pill.active {
+  border-color: rgba(245, 158, 11, 0.45);
+  color: var(--text-primary);
+  background: rgba(245, 158, 11, 0.1);
+}
+
+.v2-model-pill strong {
+  color: var(--amber);
+  font-family: var(--font-mono);
+}

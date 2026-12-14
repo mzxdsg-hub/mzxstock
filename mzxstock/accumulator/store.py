@@ -162,6 +162,52 @@ class AccumulatorStore:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS v2_vote_rounds (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    trade_date TEXT NOT NULL,
+                    run_time TEXT NOT NULL,
+                    scanned_count INTEGER NOT NULL DEFAULT 0,
+                    top5_json TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS v2_paper_trades (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    strategy_id TEXT NOT NULL,
+                    strategy_name TEXT NOT NULL,
+                    symbol TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    buy_date TEXT NOT NULL,
+                    buy_price REAL NOT NULL,
+                    buy_reason TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'OPEN',
+                    last_price REAL,
+                    peak_price REAL,
+                    hold_days INTEGER NOT NULL DEFAULT 0,
+                    unrealized_pnl_pct REAL NOT NULL DEFAULT 0,
+                    sell_date TEXT,
+                    sell_price REAL,
+                    sell_reason TEXT,
+                    pnl_pct REAL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS v2_paper_daily_reports (
+                    trade_date TEXT PRIMARY KEY,
+                    report_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
 
     def log_daily_regime(self, regime: dict[str, Any]) -> None:
         dt = str(regime.get("date") or "").strip()
@@ -819,5 +865,195 @@ class AccumulatorStore:
             "created_at": r[11],
             "finished_at": r[12],
         }
+
+    # ------------------------------------------------------------
+    # Package C: 10-Model Voting Rounds & AI Paper Trading
+    # ------------------------------------------------------------
+    def save_vote_round(self, payload: dict[str, Any]) -> int:
+        now_s = datetime.now(_CST).strftime("%Y-%m-%d %H:%M:%S")
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO v2_vote_rounds (trade_date, run_time, scanned_count, top5_json, payload_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(payload.get("trade_date") or now_s[:10]),
+                    str(payload.get("run_time") or now_s[11:]),
+                    int(payload.get("scanned_count") or 0),
+                    json.dumps(payload.get("top5") or [], ensure_ascii=False),
+                    json.dumps(payload, ensure_ascii=False),
+                    now_s,
+                ),
+            )
+            return int(cur.lastrowid or 0)
+
+    def get_recent_vote_rounds(self, limit: int = 12) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, trade_date, run_time, scanned_count, top5_json, payload_json, created_at
+                FROM v2_vote_rounds
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        out = []
+        for r in rows:
+            out.append(
+                {
+                    "id": r[0],
+                    "trade_date": r[1],
+                    "run_time": r[2],
+                    "scanned_count": r[3],
+                    "top5": json.loads(r[4]) if r[4] else [],
+                    "payload": json.loads(r[5]) if r[5] else {},
+                    "created_at": r[6],
+                }
+            )
+        return out
+
+    def open_paper_trade(
+        self,
+        *,
+        strategy_id: str,
+        strategy_name: str,
+        symbol: str,
+        name: str,
+        buy_date: str,
+        buy_price: float,
+        buy_reason: str = "",
+    ) -> int:
+        now_s = datetime.now(_CST).strftime("%Y-%m-%d %H:%M:%S")
+        px = round(float(buy_price), 2)
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO v2_paper_trades
+                    (strategy_id, strategy_name, symbol, name, buy_date, buy_price, buy_reason,
+                     status, last_price, peak_price, hold_days, unrealized_pnl_pct, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, 0, 0, ?)
+                """,
+                (strategy_id, strategy_name, symbol, name, buy_date[:10], px, buy_reason[:200], px, px, now_s),
+            )
+            return int(cur.lastrowid or 0)
+
+    def update_paper_trade_mark(
+        self,
+        trade_id: int,
+        *,
+        last_price: float,
+        peak_price: float,
+        hold_days: int,
+        unrealized_pnl_pct: float,
+    ) -> None:
+        now_s = datetime.now(_CST).strftime("%Y-%m-%d %H:%M:%S")
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE v2_paper_trades
+                SET last_price = ?, peak_price = ?, hold_days = ?, unrealized_pnl_pct = ?, updated_at = ?
+                WHERE id = ? AND status = 'OPEN'
+                """,
+                (round(last_price, 2), round(peak_price, 2), int(hold_days), round(unrealized_pnl_pct, 2), now_s, trade_id),
+            )
+
+    def close_paper_trade(
+        self,
+        trade_id: int,
+        *,
+        sell_price: float,
+        sell_date: str,
+        sell_reason: str,
+        pnl_pct: float,
+    ) -> None:
+        now_s = datetime.now(_CST).strftime("%Y-%m-%d %H:%M:%S")
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE v2_paper_trades
+                SET status = 'CLOSED', sell_price = ?, sell_date = ?, sell_reason = ?,
+                    pnl_pct = ?, last_price = ?, updated_at = ?
+                WHERE id = ? AND status = 'OPEN'
+                """,
+                (round(sell_price, 2), sell_date[:10], sell_reason[:160], round(pnl_pct, 2), round(sell_price, 2), now_s, trade_id),
+            )
+
+    def list_paper_trades(self, status: str | None = None, limit: int = 200) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            if status:
+                rows = conn.execute(
+                    """
+                    SELECT id, strategy_id, strategy_name, symbol, name, buy_date, buy_price,
+                           buy_reason, status, last_price, peak_price, hold_days, unrealized_pnl_pct,
+                           sell_date, sell_price, sell_reason, pnl_pct, updated_at
+                    FROM v2_paper_trades WHERE status = ? ORDER BY id DESC LIMIT ?
+                    """,
+                    (status, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT id, strategy_id, strategy_name, symbol, name, buy_date, buy_price,
+                           buy_reason, status, last_price, peak_price, hold_days, unrealized_pnl_pct,
+                           sell_date, sell_price, sell_reason, pnl_pct, updated_at
+                    FROM v2_paper_trades ORDER BY id DESC LIMIT ?
+                    """,
+                    (limit,),
+                ).fetchall()
+        return [
+            {
+                "id": r[0],
+                "strategy_id": r[1],
+                "strategy_name": r[2],
+                "symbol": r[3],
+                "name": r[4],
+                "buy_date": r[5],
+                "buy_price": r[6],
+                "buy_reason": r[7],
+                "status": r[8],
+                "last_price": r[9],
+                "peak_price": r[10],
+                "hold_days": r[11],
+                "unrealized_pnl_pct": r[12],
+                "sell_date": r[13],
+                "sell_price": r[14],
+                "sell_reason": r[15],
+                "pnl_pct": r[16],
+                "updated_at": r[17],
+            }
+            for r in rows
+        ]
+
+    def save_paper_daily_report(self, trade_date: str, report: dict[str, Any]) -> None:
+        now_s = datetime.now(_CST).strftime("%Y-%m-%d %H:%M:%S")
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO v2_paper_daily_reports (trade_date, report_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(trade_date) DO UPDATE SET
+                    report_json = excluded.report_json,
+                    updated_at = excluded.updated_at
+                """,
+                (trade_date[:10], json.dumps(report, ensure_ascii=False), now_s),
+            )
+
+    def list_paper_daily_reports(self, limit: int = 15) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT trade_date, report_json, updated_at
+                FROM v2_paper_daily_reports
+                ORDER BY trade_date DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [
+            {"trade_date": r[0], "report": json.loads(r[1]) if r[1] else {}, "updated_at": r[2]}
+            for r in rows
+        ]
 
 

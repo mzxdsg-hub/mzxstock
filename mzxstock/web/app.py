@@ -1734,6 +1734,102 @@ def api_backtest_task_detail(task_id: int):
     return task
 
 
+# ============================================================
+# PACKAGE C: 策略中枢 MVP (10模型并行唱票Top5 + AI虚拟操盘日报 + 36战法目录)
+# ============================================================
+class V2VotingRunRequest(BaseModel):
+    source: Literal["sample", "live"] = "live"
+    strategy: StrategyParams = Field(default_factory=StrategyParams)
+
+
+@app.post("/api/v2/voting/run")
+def api_v2_voting_run(req: V2VotingRunRequest):
+    from mzxstock.strategies.voting import run_voting_round
+
+    pool, actual_source, notice = _load_dataset_pool(req.source, max(30, req.strategy.hot_rank_top_n))
+    result = run_voting_round(pool, req.strategy)
+    result["source"] = actual_source
+    result["notice"] = notice
+    round_id = _accumulator_store.save_vote_round(result)
+    result["id"] = round_id
+    return result
+
+
+@app.get("/api/v2/voting/latest")
+def api_v2_voting_latest(limit: int = 8):
+    rounds = _accumulator_store.get_recent_vote_rounds(limit=max(1, min(30, limit)))
+    latest = rounds[0]["payload"] if rounds else None
+    if latest and rounds:
+        latest["id"] = rounds[0]["id"]
+    history = [
+        {
+            "id": r["id"],
+            "trade_date": r["trade_date"],
+            "run_time": r["run_time"],
+            "scanned_count": r["scanned_count"],
+            "top5": r["top5"],
+        }
+        for r in rounds
+    ]
+    return {"latest": latest, "history": history}
+
+
+@app.post("/api/v2/paper/run")
+def api_v2_paper_run(req: V2VotingRunRequest):
+    from mzxstock.accumulator.paper_trader import run_ai_paper_trading_cycle
+    from mzxstock.strategies.voting import run_voting_round
+
+    pool, actual_source, _ = _load_dataset_pool(req.source, max(30, req.strategy.hot_rank_top_n))
+    voting_res = run_voting_round(pool, req.strategy)
+    voting_res["source"] = actual_source
+    _accumulator_store.save_vote_round(voting_res)
+
+    price_map: dict[str, dict] = {}
+    for sym, name, _, _, df in pool:
+        if not df.empty:
+            price_map[sym] = {"close": float(df.iloc[-1]["close"]), "name": name}
+
+    # Also mark any existing OPEN paper trades whose symbols aren't in today's hot pool
+    open_trades = _accumulator_store.list_paper_trades(status="OPEN", limit=200)
+    missing_syms = sorted({t["symbol"] for t in open_trades if t["symbol"] not in price_map})
+    if missing_syms and actual_source == "live":
+        try:
+            qmap = _tencent_provider.get_realtime_quotes_batch(missing_syms)
+            for s, q in qmap.items():
+                if float(q.get("close") or 0) > 0:
+                    price_map[s] = {"close": float(q["close"]), "name": q.get("name", s)}
+        except Exception:
+            pass
+
+    report = run_ai_paper_trading_cycle(_accumulator_store, voting_res, price_map)
+    return {
+        "source": actual_source,
+        "voting": voting_res,
+        "report": report,
+        "open_trades": _accumulator_store.list_paper_trades(status="OPEN", limit=60),
+        "closed_trades": _accumulator_store.list_paper_trades(status="CLOSED", limit=60),
+    }
+
+
+@app.get("/api/v2/paper/reports")
+def api_v2_paper_reports(limit: int = 10):
+    reports = _accumulator_store.list_paper_daily_reports(limit=max(1, min(30, limit)))
+    return {
+        "latest": reports[0]["report"] if reports else None,
+        "history": reports,
+        "open_trades": _accumulator_store.list_paper_trades(status="OPEN", limit=60),
+        "closed_trades": _accumulator_store.list_paper_trades(status="CLOSED", limit=60),
+    }
+
+
+@app.get("/api/strategies/catalog")
+def api_strategies_catalog():
+    from mzxstock.strategies.catalog import STRATEGY_CATALOG
+
+    return {"total": len(STRATEGY_CATALOG), "items": STRATEGY_CATALOG}
+
+
+
 
 
 

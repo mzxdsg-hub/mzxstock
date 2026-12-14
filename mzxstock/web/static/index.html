@@ -971,6 +971,33 @@
             </ul>
           </article>
         </div>
+
+        <div class="panel-box no-inner-scroll" style="margin-top:14px;">
+          <div class="panel-header">
+            <div class="top-params-title-row">
+              <h3>完整战法知识库目录（43 套战法 · 与 X1 模型映射关系）</h3>
+              <span class="muted">已量化上线的 10 套核心模型实时接入「策略中枢」并行唱票与 AI 虚拟操盘</span>
+            </div>
+          </div>
+          <div class="sub-tabs" id="spec-cat-pills" style="flex-wrap:wrap;"></div>
+          <div class="table-wrap full-page-table">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>分类</th>
+                  <th>战法名称</th>
+                  <th>系统状态</th>
+                  <th>核心逻辑与规则</th>
+                  <th>典型周期</th>
+                  <th>风险</th>
+                </tr>
+              </thead>
+              <tbody id="spec-catalog-tbody">
+                <tr><td colspan="6" class="empty-cell">切换到「策略逻辑」自动加载完整战法目录...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
       </section>
 
       <!-- TAB 8 (INDEPENDENT V2): 策略中枢 (Sprint 1+2+3: ①龙头首阴全闭环 · 选股分层 → 盘中三色买点 & 猛拉 → X3卖点跟踪 → T+1/3/5胜率复盘) -->
@@ -1287,6 +1314,87 @@
             </table>
           </div>
         </div>
+
+        <!-- Package C Panel 1: 选股智脑 · 10模型并行唱票 Top 5 (MVP 等权留存) -->
+        <div class="panel-box" id="v2-voting-box">
+          <div class="panel-header">
+            <div class="top-params-title-row">
+              <h3>选股智脑 · 10 模型并行唱票 Top 5 <span class="badge badge-buy">MVP 等权留存</span></h3>
+              <span class="muted" id="v2-vote-meta">10 个量化模型并行输出 Top5 → 过滤 ST/停牌 → 票仓汇总取前 5（二期按胜率加权）</span>
+            </div>
+            <div class="panel-actions">
+              <button type="button" class="btn-primary compact-btn" id="btn-v2-run-vote">立即 10 模型唱票</button>
+            </div>
+          </div>
+          <div class="v2-models-strip" id="v2-vote-models-strip"></div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>排名</th>
+                  <th>标的</th>
+                  <th>得票数 (X/10)</th>
+                  <th>涨跌(现价)</th>
+                  <th>提名模型</th>
+                  <th>综合推荐理由</th>
+                </tr>
+              </thead>
+              <tbody id="v2-vote-tbody">
+                <tr><td colspan="6" class="empty-cell">点击「立即 10 模型唱票」运行选股智脑并沉淀票仓日志</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Package C Panel 2: AI 虚拟操盘与每日操盘日报 -->
+        <div class="panel-box" id="v2-paper-box">
+          <div class="panel-header">
+            <div class="top-params-title-row">
+              <h3>AI 策略自拟买卖 · 每日虚拟操盘日报</h3>
+              <span class="muted" id="v2-paper-meta">各策略按 A 股 T+1 自动虚拟买入/止盈止损轮动，沉淀真实盈亏供复盘与二期加权</span>
+            </div>
+            <div class="panel-actions">
+              <button type="button" class="btn-secondary" id="btn-v2-run-paper">运行今日 AI 模拟操盘</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>策略模型</th>
+                  <th>虚拟在仓</th>
+                  <th>已平仓数</th>
+                  <th>历史胜率</th>
+                  <th>均已实现盈亏</th>
+                  <th>当前在仓浮盈</th>
+                  <th>今日操作</th>
+                </tr>
+              </thead>
+              <tbody id="v2-paper-sb-tbody">
+                <tr><td colspan="7" class="empty-cell">点击「运行今日 AI 模拟操盘」生成各策略操盘日报</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="v2-ledger-head"><h4>AI 虚拟买卖与平仓操作明细</h4></div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>状态</th>
+                  <th>策略模型</th>
+                  <th>标的</th>
+                  <th>虚拟买入</th>
+                  <th>现价 / 平仓</th>
+                  <th>盈亏</th>
+                  <th>AI 操盘理由</th>
+                </tr>
+              </thead>
+              <tbody id="v2-paper-trades-tbody">
+                <tr><td colspan="7" class="empty-cell">暂无 AI 虚拟成交明细</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
       </section>
 
       <!-- TAB 9: K线双盲训练 (v2.3 · 后端同花顺主源代理) -->
@@ -1393,10 +1501,11 @@
   <!-- Sprint 2 Floating 3-Color Toast Alert Stack -->
   <div id="v2-toast-stack" class="v2-toast-stack" aria-live="assertive"></div>
 
-  <script src="/static/app.js?v=19"></script>
-  <script src="/static/hover_preview.js?v=19"></script>
-  <script src="/static/modules.js?v=19"></script>
-  <script src="/static/v2hub.js?v=19"></script>
-  <script src="/static/pkg_b.js?v=19"></script>
+  <script src="/static/app.js?v=20"></script>
+  <script src="/static/hover_preview.js?v=20"></script>
+  <script src="/static/modules.js?v=20"></script>
+  <script src="/static/v2hub.js?v=20"></script>
+  <script src="/static/pkg_b.js?v=20"></script>
+  <script src="/static/pkg_c.js?v=20"></script>
 </body>
 </html>
