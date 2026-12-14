@@ -63,6 +63,9 @@
         <button class="nav-tab" data-tab="spec" id="tab-spec">
           <span class="nav-dot"></span>策略逻辑
         </button>
+        <button class="nav-tab" data-tab="trainer" id="tab-trainer">
+          <span class="nav-dot"></span>K线双盲训练 <span class="nav-v2-pill">v2.3</span>
+        </button>
       </nav>
       <div class="left-nav-footer">
         <div class="nav-tip">
@@ -1216,6 +1219,20 @@
           </div>
         </div>
       </section>
+
+      <!-- TAB 9: K线双盲训练 (v2.3 · 后端同花顺主源代理) -->
+      <section class="tab-panel trainer-tab-panel" id="panel-trainer">
+        <div class="panel-box trainer-bar">
+          <div class="top-params-title-row">
+            <h3>K线双盲训练 <span class="badge badge-buy">v2.3</span></h3>
+            <span class="muted">全市场 5,580 股历史日线 &amp; 分时双盲盘感训练 · 已接入 mzxstock 后端同花顺主源（新浪自动兜底）</span>
+          </div>
+          <div class="panel-actions">
+            <a class="btn-secondary" href="/trainer" target="_blank" rel="noopener">新窗口全屏打开 ↗</a>
+          </div>
+        </div>
+        <iframe id="trainer-iframe" class="trainer-iframe" data-src="/trainer" title="K线双盲训练"></iframe>
+      </section>
     </main>
   </div>
 
@@ -1231,8 +1248,8 @@
   <!-- Sprint 2 Floating 3-Color Toast Alert Stack -->
   <div id="v2-toast-stack" class="v2-toast-stack" aria-live="assertive"></div>
 
-  <script src="/static/app.js?v=15"></script>
-  <script src="/static/modules.js?v=15"></script>
-  <script src="/static/v2hub.js?v=15"></script>
+  <script src="/static/app.js?v=16"></script>
+  <script src="/static/modules.js?v=16"></script>
+  <script src="/static/v2hub.js?v=16"></script>
 </body>
 </html>

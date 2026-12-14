@@ -2366,3 +2366,36 @@ tr.rank-changed {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
+
+/* ============================================================
+   TAB 9: K线双盲训练 (v2.3 Embedded Isolated Frame)
+   ============================================================ */
+.trainer-tab-panel {
+  gap: 8px;
+}
+
+.trainer-bar {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 14px;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.trainer-iframe {
+  width: 100%;
+  height: calc(100vh - 122px);
+  min-height: 700px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: #0b0e14;
+  display: block;
+}
+
+@media (max-width: 1200px) {
+  .trainer-iframe {
+    height: calc(100vh - 150px);
+    min-height: 600px;
+  }
+}

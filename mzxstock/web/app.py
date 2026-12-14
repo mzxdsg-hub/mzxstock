@@ -44,6 +44,7 @@ from mzxstock.strategy.anomaly import (
     get_board_and_benchmark,
 )
 from mzxstock.strategy.first_yin import analyze_stock
+from mzxstock.web.trainer import TRAINER_DAY_RE, TRAINER_SYM_RE, TrainerDataService
 
 STATIC_DIR = Path(__file__).parent / "static"
 SYMBOL_RE = re.compile(r"^\d{6}$")
@@ -54,6 +55,9 @@ _tencent_provider = TencentProvider()
 _akshare_provider = AKShareProvider()
 _accumulator_store = AccumulatorStore(_tencent_provider.cache_dir / "v2_accumulator.db")
 _webhook_notifier = WebhookNotifier(_tencent_provider.cache_dir / "v2_webhook_config.json")
+_trainer_service = TrainerDataService(
+    Path(__file__).resolve().parents[1] / "data" / "trainer_universe.json"
+)
 
 
 def _build_default_v2_hub() -> dict:
@@ -163,8 +167,9 @@ async def security_middleware(request: Request, call_next):
             )
 
     # 2. Per-IP sliding-window rate limit on compute/upstream API endpoints
-    if path.startswith("/api/") and path != "/api/health":
-        limit = int(os.getenv("MZXSTOCK_RATE_LIMIT_PER_MIN", "90"))
+    if path.startswith("/api/") and path != "/api/health" and path != "/api/trainer/universe.js":
+        base_limit = int(os.getenv("MZXSTOCK_RATE_LIMIT_PER_MIN", "90"))
+        limit = max(base_limit, 300) if path.startswith("/api/trainer/") else base_limit
         if limit > 0:
             now = time.monotonic()
             ip = _client_ip(request)
@@ -181,7 +186,7 @@ async def security_middleware(request: Request, call_next):
 
     response = await call_next(request)
     response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["X-Frame-Options"] = "SAMEORIGIN" if path == "/trainer" else "DENY"
     response.headers["Referrer-Policy"] = "no-referrer"
     return response
 
@@ -1227,6 +1232,65 @@ def api_v2_analytics(
         "last_settled_date": _v2_monitor._last_settled_date,
         **data,
     }
+
+
+# ============================================================
+# TAB 9: K线双盲训练 (v2.3 · 后端同花顺主源 + 新浪兜底代理)
+# ============================================================
+@app.get("/trainer")
+def trainer_page():
+    return FileResponse(
+        STATIC_DIR / "trainer" / "index.html",
+        media_type="text/html; charset=utf-8",
+        headers={"Cache-Control": "no-cache"},
+    )
+
+
+@app.get("/api/trainer/universe.js")
+def api_trainer_universe_js():
+    return Response(
+        content=_trainer_service.get_universe_js(),
+        media_type="application/javascript; charset=utf-8",
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
+
+
+@app.get("/api/trainer/daily/{sym}")
+def api_trainer_daily(sym: str):
+    code = sym.lower().strip()
+    if not TRAINER_SYM_RE.fullmatch(code):
+        raise HTTPException(status_code=400, detail="代码格式无效，需为 sh/sz/bj + 6位数字")
+    return _trainer_service.get_daily(code)
+
+
+@app.get("/api/trainer/intraday/{sym}")
+def api_trainer_intraday(
+    sym: str,
+    day: str,
+    period: int = 61,
+):
+    code = sym.lower().strip()
+    if not TRAINER_SYM_RE.fullmatch(code):
+        raise HTTPException(status_code=400, detail="代码格式无效，需为 sh/sz/bj + 6位数字")
+    if not TRAINER_DAY_RE.fullmatch(day.strip()):
+        raise HTTPException(status_code=400, detail="日期格式无效，需为 YYYY-MM-DD")
+    if period not in (61, 41):
+        raise HTTPException(status_code=400, detail="period 仅支持 61(1分钟) 或 41(15分钟)")
+    return _trainer_service.get_ths_intraday_day(code, day.strip(), period=period)
+
+
+@app.get("/api/trainer/sina-min/{sym}")
+def api_trainer_sina_min(
+    sym: str,
+    scale: int = 1,
+):
+    code = sym.lower().strip()
+    if not TRAINER_SYM_RE.fullmatch(code):
+        raise HTTPException(status_code=400, detail="代码格式无效，需为 sh/sz/bj + 6位数字")
+    if scale not in (1, 5, 15, 30, 60):
+        raise HTTPException(status_code=400, detail="scale 仅支持 1/5/15/30/60")
+    return _trainer_service.get_sina_min(code, scale=scale)
+
 
 
 

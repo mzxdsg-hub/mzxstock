@@ -1032,6 +1032,18 @@ function initEvents() {
       } else if (tab === "screener") {
         renderKlineChart();
         renderIntradayChart();
+      } else if (tab === "trainer") {
+        const frame = $("trainer-iframe");
+        if (frame) {
+          if (!frame.getAttribute("src") && frame.dataset.src) {
+            frame.setAttribute("src", frame.dataset.src);
+          }
+          setTimeout(() => {
+            try {
+              frame.contentWindow?.focus();
+            } catch (_) {}
+          }, 120);
+        }
       }
       if (typeof window.onMzxTabSwitch === "function") {
         window.onMzxTabSwitch(tab);

@@ -888,6 +888,39 @@ def test_ths_primary_kline_intraday_profile_and_fallback(tmp_path, monkeypatch):
     assert prof["concepts"] == ["华为昇腾", "人工智能"]
 
 
+def test_kline_trainer_integration():
+    """Integrated K线双盲训练 v2.3 tab, /trainer SAMEORIGIN framing, universe bundle, and proxy validation."""
+    client = TestClient(app)
+
+    # 1. Left-nav tab & iframe container present in main index
+    home = client.get("/")
+    assert home.status_code == 200
+    assert home.headers.get("x-frame-options") == "DENY"
+    assert 'id="tab-trainer"' in home.text
+    assert 'id="panel-trainer"' in home.text
+    assert 'data-src="/trainer"' in home.text
+
+    # 2. /trainer page serves SAMEORIGIN and wires backend proxy endpoints
+    tr = client.get("/trainer")
+    assert tr.status_code == 200
+    assert tr.headers.get("x-frame-options") == "SAMEORIGIN"
+    assert "/api/trainer/universe.js" in tr.text
+    assert "/api/trainer/daily/" in tr.text
+    assert "/api/trainer/intraday/" in tr.text
+
+    # 3. Universe bundle serves valid JS with 5,580 stocks
+    u = client.get("/api/trainer/universe.js")
+    assert u.status_code == 200
+    assert u.text.startswith("window.__TRAINER_RAW__ = {")
+    assert '"bj920000"' in u.text
+
+    # 4. Strict symbol/day validation rejects invalid inputs
+    assert client.get("/api/trainer/daily/badcode").status_code == 400
+    assert client.get("/api/trainer/intraday/sz002261?day=bad-date&period=61").status_code == 400
+    assert client.get("/api/trainer/sina-min/badcode?scale=1").status_code == 400
+
+
+
 
 
 
