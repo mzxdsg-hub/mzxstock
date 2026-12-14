@@ -167,13 +167,22 @@ async def security_middleware(request: Request, call_next):
             )
 
     # 2. Per-IP sliding-window rate limit on compute/upstream API endpoints
-    if path.startswith("/api/") and path != "/api/health" and path != "/api/trainer/universe.js":
-        base_limit = int(os.getenv("MZXSTOCK_RATE_LIMIT_PER_MIN", "90"))
-        limit = max(base_limit, 300) if path.startswith("/api/trainer/") else base_limit
+    # Zero-upstream local-state polling paths are exempt so 5s intraday polling never self-throttles
+    _rate_exempt = {
+        "/api/health",
+        "/api/cache/status",
+        "/api/v2/intraday/state",
+        "/api/trainer/universe.js",
+    }
+    if path.startswith("/api/") and path not in _rate_exempt:
+        base_limit = int(os.getenv("MZXSTOCK_RATE_LIMIT_PER_MIN", "240"))
+        is_trainer = path.startswith("/api/trainer/")
+        limit = max(base_limit, 360) if is_trainer else base_limit
         if limit > 0:
             now = time.monotonic()
             ip = _client_ip(request)
-            bucket = _rate_buckets[ip]
+            bucket_key = f"{ip}:trainer" if is_trainer else f"{ip}:main"
+            bucket = _rate_buckets[bucket_key]
             while bucket and now - bucket[0] > 60.0:
                 bucket.popleft()
             if len(bucket) >= limit:

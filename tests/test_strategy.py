@@ -920,6 +920,30 @@ def test_kline_trainer_integration():
     assert client.get("/api/trainer/sina-min/badcode?scale=1").status_code == 400
 
 
+def test_rate_limit_exemptions_and_bucket_isolation(monkeypatch):
+    """5s intraday state polling and trainer bursts must never trigger HTTP 429 on main APIs."""
+    from mzxstock.web.app import _rate_buckets
+
+    _rate_buckets.clear()
+    monkeypatch.setenv("MZXSTOCK_RATE_LIMIT_PER_MIN", "3")
+    client = TestClient(app)
+
+    # Zero-upstream polling endpoints never consume rate-limit quota
+    for _ in range(10):
+        assert client.get("/api/v2/intraday/state").status_code == 200
+        assert client.get("/api/cache/status").status_code == 200
+
+    # Trainer requests use isolated bucket and do not exhaust main bucket
+    for _ in range(10):
+        assert client.get("/api/trainer/daily/badcode").status_code == 400
+
+    # Main endpoint still has its full quota (3 requests)
+    for _ in range(3):
+        assert client.post("/api/scan", json={"source": "sample"}).status_code == 200
+    assert client.post("/api/scan", json={"source": "sample"}).status_code == 429
+    _rate_buckets.clear()
+
+
 
 
 
