@@ -2450,3 +2450,249 @@ tr.rank-changed {
   font-size: 11px;
   line-height: 1.4;
 }
+
+/* ============================================================
+   PACKAGE B: Alerts Feel Filter, Backtest Tasks Modal, Holdings
+   ============================================================ */
+.alert-feel-details {
+  margin-top: 8px;
+  padding: 8px 10px;
+  background: var(--bg-root);
+  border: 1px dashed var(--border-strong);
+  border-radius: 6px;
+  font-size: 12px;
+}
+
+.alert-feel-details summary {
+  cursor: pointer;
+  color: var(--amber);
+  font-weight: 500;
+}
+
+.alert-feel-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 8px;
+  align-items: flex-end;
+}
+
+.alert-feel-grid label {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.alert-feel-grid label.toggle-item {
+  flex-direction: row;
+  align-items: center;
+  color: var(--text-primary);
+  font-size: 12px;
+  padding-bottom: 4px;
+}
+
+.alert-feel-grid input[type="number"] {
+  width: 78px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-strong);
+  color: var(--text-primary);
+  padding: 4px 6px;
+  border-radius: 4px;
+  font-family: var(--font-mono);
+}
+
+.alert-rule-btn {
+  cursor: pointer;
+  border: 1px solid rgba(245, 158, 11, 0.45);
+}
+
+.bt-secondary-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: flex-end;
+}
+
+.bt-sec-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.bt-sec-item input {
+  width: 96px;
+  background: var(--bg-root);
+  border: 1px solid var(--border-strong);
+  color: var(--text-primary);
+  padding: 4px 7px;
+  border-radius: 4px;
+  font-family: var(--font-mono);
+}
+
+.bt-progress-box {
+  gap: 6px;
+  border-color: rgba(245, 158, 11, 0.45);
+}
+
+.bt-progress-txt {
+  font-size: 12px;
+}
+
+.bt-progress-track {
+  height: 6px;
+  background: var(--bg-root);
+  border-radius: 999px;
+  overflow: hidden;
+}
+
+.bt-progress-fill {
+  height: 100%;
+  background: linear-gradient(90deg, var(--amber), var(--up));
+  transition: width 0.25s ease;
+}
+
+.mzx-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 140;
+  background: rgba(5, 9, 16, 0.72);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 18px;
+}
+
+.mzx-modal-card {
+  width: min(920px, 100%);
+  max-height: 86vh;
+  background: var(--bg-panel);
+  border: 1px solid rgba(245, 158, 11, 0.5);
+  border-radius: 10px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.65);
+}
+
+.mzx-modal-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border);
+  font-size: 14px;
+  color: var(--amber);
+}
+
+.mzx-modal-body {
+  padding: 14px 16px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.bt-log-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 10px 12px;
+  background: var(--bg-root);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 12px;
+}
+
+.bt-log-params summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--sky);
+}
+
+.bt-log-params pre {
+  margin-top: 6px;
+  padding: 8px;
+  background: var(--bg-root);
+  border-radius: 5px;
+  font-size: 11px;
+  overflow-x: auto;
+}
+
+.hold-add-drawer {
+  padding: 10px 12px;
+  background: var(--bg-root);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  border-radius: 6px;
+}
+
+.hold-add-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: flex-end;
+}
+
+.hold-add-form label {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.hold-add-form input {
+  background: var(--bg-panel);
+  border: 1px solid var(--border-strong);
+  color: var(--text-primary);
+  padding: 5px 8px;
+  border-radius: 4px;
+  font-size: 12px;
+  font-family: var(--font-mono);
+  width: 105px;
+}
+
+.hold-add-form input[type="date"] {
+  width: 132px;
+}
+
+.hold-search-wrap {
+  position: relative;
+}
+
+.hold-search-wrap input {
+  width: 210px;
+  font-family: inherit;
+}
+
+.hold-search-suggest {
+  position: absolute;
+  top: 100%;
+  left: 0;
+  right: 0;
+  z-index: 60;
+  margin-top: 3px;
+  background: #171f2e;
+  border: 1px solid var(--amber);
+  border-radius: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.55);
+}
+
+.hold-sug-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  font-size: 12px;
+  cursor: pointer;
+  border-bottom: 1px solid rgba(34, 44, 60, 0.6);
+}
+
+.hold-sug-item:hover {
+  background: rgba(245, 158, 11, 0.14);
+}

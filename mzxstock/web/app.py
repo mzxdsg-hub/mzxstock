@@ -6,6 +6,7 @@ import base64
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import asynccontextmanager
+import json
 import os
 from pathlib import Path
 import re
@@ -954,6 +955,8 @@ class PresetAlertRule(BaseModel):
 
 class AlertsEvaluateRequest(BaseModel):
     rules: list[PresetAlertRule] = Field(default_factory=lambda: [PresetAlertRule()])
+    use_strategy_filter: bool = False
+    strategy: StrategyParams = Field(default_factory=StrategyParams)
 
 
 @app.post("/api/alerts/evaluate")
@@ -986,6 +989,10 @@ def api_alerts_evaluate(req: AlertsEvaluateRequest):
             matches.append(
                 {
                     "rule_name": rule.name,
+                    "rule_spec": {
+                        **rule.model_dump(),
+                        "use_strategy_filter": req.use_strategy_filter,
+                    },
                     "symbol": st["symbol"],
                     "name": st["name"],
                     "close": st["close"],
@@ -1007,12 +1014,30 @@ def api_alerts_evaluate(req: AlertsEvaluateRequest):
             )
 
     matches.sort(key=lambda x: (-x["pct_5d"], x["turnover_rate"]))
+    # Optional cross-filter using Screener's 体感参数 (off by default per spec)
+    if req.use_strategy_filter and matches:
+        filtered: list[dict] = []
+        for m in matches[:24]:
+            try:
+                kdf = _tencent_provider.get_kline(m["symbol"], days=45)
+                if len(kdf) < 12:
+                    continue
+                res, _ = analyze_stock(kdf, symbol=m["symbol"], name=m["name"], params=req.strategy)
+                if res.status in ("BUY_SIGNAL", "CANDIDATE", "WATCH"):
+                    m["hit_reason"] += f" | 体感参数命中: {res.status_label}"
+                    m["strategy_status"] = res.status_label
+                    filtered.append(m)
+            except Exception:
+                continue
+        matches = filtered
+
     return {
         "updated_at": time.strftime("%H:%M:%S"),
         "top_sector": hot_sectors[0] if hot_sectors else None,
         "price_cage_note": "同花顺短线精灵「突破价格笼子」秒级逐笔流暂为占位（待接国内券商/逐笔行情源），当前已启用预设买点定时扫描提醒。",
+        "use_strategy_filter": req.use_strategy_filter,
         "total": len(matches),
-        "items": matches[:40],
+        "items": matches[:60],
     }
 
 
@@ -1456,6 +1481,258 @@ def api_trainer_sina_min(
     if scale not in (1, 5, 15, 30, 60):
         raise HTTPException(status_code=400, detail="scale 仅支持 1/5/15/30/60")
     return _trainer_service.get_sina_min(code, scale=scale)
+
+
+# ============================================================
+# PACKAGE B: 股票代码/名称搜索 + 我的持仓增强视图 + 异步历史回测任务
+# ============================================================
+_STOCK_INDEX_CACHE: list[dict] = []
+
+
+def _get_stock_search_index() -> list[dict]:
+    global _STOCK_INDEX_CACHE
+    if _STOCK_INDEX_CACHE:
+        return _STOCK_INDEX_CACHE
+    try:
+        raw = json.loads(_trainer_service.universe_path.read_text(encoding="utf-8"))
+        ind_names = raw.get("indNames") or []
+        ind_arr = raw.get("ind") or []
+        out = []
+        for idx, item in enumerate(raw.get("list") or []):
+            tx_sym, name = str(item[0]), str(item[1])
+            code = tx_sym[2:] if len(tx_sym) == 8 else tx_sym
+            ind_i = ind_arr[idx] if idx < len(ind_arr) else -1
+            ind_name = ind_names[ind_i] if 0 <= ind_i < len(ind_names) else ""
+            out.append({"symbol": code, "name": name, "industry": ind_name})
+        _STOCK_INDEX_CACHE = out
+    except Exception:
+        _STOCK_INDEX_CACHE = []
+    return _STOCK_INDEX_CACHE
+
+
+@app.get("/api/stocks/search")
+def api_stocks_search(q: str = "", limit: int = 12):
+    query = q.strip().upper()
+    if not query:
+        return {"items": []}
+    limit = max(1, min(30, limit))
+    idx = _get_stock_search_index()
+    exact: list[dict] = []
+    prefix: list[dict] = []
+    contains: list[dict] = []
+    for item in idx:
+        sym = item["symbol"]
+        nm = item["name"].upper()
+        if sym == query or nm == query:
+            exact.append(item)
+        elif sym.startswith(query) or nm.startswith(query):
+            prefix.append(item)
+        elif query in sym or query in nm:
+            contains.append(item)
+        if len(exact) + len(prefix) >= limit * 2:
+            break
+    return {"items": (exact + prefix + contains)[:limit]}
+
+
+@app.get("/api/holdings/enriched")
+def api_holdings_enriched(source: Literal["live", "sample"] = "live"):
+    """Rich multi-board-style holdings list (sparkline, 3d/5d/10d/20d, industry, X3 real-time exit advice)."""
+    rows = _accumulator_store.list_positions(limit=80)
+    open_syms = sorted({r["symbol"] for r in rows if r["status"] == "OPEN"})
+
+    live_quotes: dict[str, dict] = {}
+    if open_syms and source == "live":
+        try:
+            live_quotes = _tencent_provider.get_realtime_quotes_batch(open_syms, bypass_cache=True)
+        except Exception:
+            live_quotes = {}
+
+    # Industry lookup from local universe index (0ms!)
+    ind_map = {x["symbol"]: x["industry"] for x in _get_stock_search_index()}
+
+    open_items = []
+    closed_items = []
+    sell_alerts = 0
+    for r in rows:
+        sym = r["symbol"]
+        if r["status"] != "OPEN":
+            closed_items.append({**r, "industry": ind_map.get(sym, "--")})
+            continue
+        kdf = None
+        try:
+            kdf = _sample_provider.get_kline(sym) if source == "sample" else _tencent_provider.get_kline(sym, days=35)
+        except Exception:
+            kdf = None
+
+        q = live_quotes.get(sym) or {}
+        advice = evaluate_position_exit(r, kdf, live_quote=q)
+        if advice["peak_price"] > float(r.get("peak_price") or 0.0):
+            try:
+                _accumulator_store.update_position_peak(r["id"], advice["peak_price"])
+            except Exception:
+                pass
+        if advice["severity"] in ("HIGH", "MEDIUM"):
+            sell_alerts += 1
+
+        spark = []
+        pct_3d = pct_5d = pct_10d = pct_20d = 0.0
+        amplitude_pct = float(q.get("amplitude_pct") or 0.0)
+        turnover_rate = float(q.get("turnover_rate") or 0.0)
+        float_mcap = float(q.get("float_mcap") or 0.0)
+        if kdf is not None and not kdf.empty:
+            tail15 = kdf.tail(15)
+            spark = [
+                {
+                    "o": round(float(b["open"]), 2),
+                    "h": round(float(b["high"]), 2),
+                    "l": round(float(b["low"]), 2),
+                    "c": round(float(b["close"]), 2),
+                }
+                for _, b in tail15.iterrows()
+            ]
+            closes = [float(x) for x in kdf["close"].tolist()]
+            cur_c = float(q.get("close") or closes[-1])
+            def _chg(n: int) -> float:
+                if len(closes) > n and closes[-(n + 1)] > 0:
+                    return round((cur_c - closes[-(n + 1)]) / closes[-(n + 1)] * 100.0, 2)
+                return 0.0
+            pct_3d, pct_5d, pct_10d, pct_20d = _chg(3), _chg(5), _chg(10), _chg(20)
+            if turnover_rate <= 0:
+                turnover_rate = round(float(kdf.iloc[-1].get("turnover_rate") or 0.0), 2)
+            if amplitude_pct <= 0 and float(kdf.iloc[-1]["low"]) > 0:
+                lo_v = float(kdf.iloc[-1]["low"])
+                hi_v = float(kdf.iloc[-1]["high"])
+                amplitude_pct = round((hi_v - lo_v) / lo_v * 100.0, 2)
+
+        open_items.append(
+            {
+                **r,
+                "industry": ind_map.get(sym, "--"),
+                "sparkline": spark,
+                "close": advice["current_price"],
+                "pct_chg": advice["intraday_pct"],
+                "amplitude_pct": round(amplitude_pct, 2),
+                "turnover_rate": round(turnover_rate, 2),
+                "float_mcap": round(float_mcap, 1),
+                "pct_3d": pct_3d,
+                "pct_5d": pct_5d,
+                "pct_10d": pct_10d,
+                "pct_20d": pct_20d,
+                "exit_advice": advice,
+            }
+        )
+
+    return {
+        "updated_at": time.strftime("%H:%M:%S"),
+        "open_count": len(open_items),
+        "closed_count": len(closed_items),
+        "sell_alert_count": sell_alerts,
+        "open_positions": open_items,
+        "closed_positions": closed_items[:40],
+    }
+
+
+class BacktestTaskRequest(BaseModel):
+    source: Literal["sample", "live"] = "live"
+    strategy_id: str = Field(default="01_first_yin", max_length=32)
+    strategy_name: str = Field(default="① 龙头首阴", max_length=40)
+    strategy: StrategyParams = Field(default_factory=StrategyParams)
+    backtest: BacktestParams = Field(default_factory=BacktestParams)
+    secondary_params: dict = Field(default_factory=dict)
+    run_grid: bool = False
+
+
+def _execute_backtest_task(task_id: int, req: BacktestTaskRequest) -> None:
+    try:
+        _accumulator_store.update_backtest_task(task_id, progress_pct=15)
+        pool, actual_source, notice = _load_dataset_pool(req.source, req.strategy.hot_rank_top_n)
+        _accumulator_store.update_backtest_task(task_id, progress_pct=45)
+
+        all_dates = []
+        for _, _, _, _, df in pool:
+            if not df.empty and "date" in df.columns:
+                all_dates.append(str(df.iloc[0]["date"])[:10])
+                all_dates.append(str(df.iloc[-1]["date"])[:10])
+        date_range = f"{min(all_dates)} ~ {max(all_dates)}" if all_dates else "--"
+
+        report = run_backtest(pool, req.strategy, req.backtest)
+        _accumulator_store.update_backtest_task(task_id, progress_pct=82)
+        grid = run_param_grid(pool, req.strategy, req.backtest) if req.run_grid else []
+
+        report_dict = report.model_dump()
+        summary = {
+            "source": actual_source,
+            "pool_size": len(pool),
+            "total_trades": report_dict.get("total_trades", 0),
+            "win_rate_pct": report_dict.get("win_rate_pct", 0.0),
+            "profit_loss_ratio": report_dict.get("profit_loss_ratio", 0.0),
+            "total_return_pct": report_dict.get("total_return_pct", 0.0),
+            "max_drawdown_pct": report_dict.get("max_drawdown_pct", 0.0),
+            "avg_return_pct": report_dict.get("avg_return_pct", 0.0),
+        }
+        full_result = {
+            "source": actual_source,
+            "notice": notice,
+            "date_range": date_range,
+            "strategy_id": req.strategy_id,
+            "strategy_name": req.strategy_name,
+            "report": report_dict,
+            "grid": grid,
+        }
+        _accumulator_store.update_backtest_task(
+            task_id,
+            status="DONE",
+            progress_pct=100,
+            date_range=date_range,
+            summary=summary,
+            result=full_result,
+        )
+    except Exception as exc:
+        _accumulator_store.update_backtest_task(
+            task_id,
+            status="FAILED",
+            progress_pct=100,
+            error=str(exc),
+        )
+
+
+@app.post("/api/backtest/tasks")
+def api_backtest_task_create(req: BacktestTaskRequest):
+    task_id = _accumulator_store.create_backtest_task(
+        strategy_id=req.strategy_id,
+        strategy_name=req.strategy_name,
+        source=req.source,
+        params={
+            "strategy": req.strategy.model_dump(),
+            "backtest": req.backtest.model_dump(),
+            "secondary_params": req.secondary_params,
+            "run_grid": req.run_grid,
+        },
+    )
+    if os.getenv("PYTEST_CURRENT_TEST"):
+        _execute_backtest_task(task_id, req)
+    else:
+        threading.Thread(
+            target=_execute_backtest_task,
+            args=(task_id, req),
+            name=f"mzxstock-bt-{task_id}",
+            daemon=True,
+        ).start()
+    return _accumulator_store.get_backtest_task(task_id)
+
+
+@app.get("/api/backtest/tasks")
+def api_backtest_tasks_list(limit: int = 25):
+    return {"items": _accumulator_store.list_backtest_tasks(limit=max(1, min(60, limit)))}
+
+
+@app.get("/api/backtest/tasks/{task_id}")
+def api_backtest_task_detail(task_id: int):
+    task = _accumulator_store.get_backtest_task(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="回测任务不存在")
+    return task
+
 
 
 

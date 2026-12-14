@@ -558,10 +558,11 @@
       tbody.innerHTML = `<tr><td colspan="12" class="empty-cell">正在巡检全市场强势股买点...</td></tr>`;
     }
     try {
+      const feel = typeof window.readAlertFeelFilter === "function" ? window.readAlertFeelFilter() : {};
       const res = await fetch("/api/alerts/evaluate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ rules: mState.alertRules }),
+        body: JSON.stringify({ rules: mState.alertRules, ...feel }),
       });
       if (!res.ok) {
         const errBody = await res.json().catch(() => ({}));
@@ -570,7 +571,8 @@
       const data = await res.json();
       if (data.price_cage_note) $("alert-cage-note").textContent = data.price_cage_note;
       const topSec = data.top_sector ? `领涨行业 ${data.top_sector.name}(${data.top_sector.pct_chg > 0 ? "+" : ""}${data.top_sector.pct_chg}%)` : "";
-      $("alert-eval-meta").textContent = `命中 ${data.total} 条 · ${topSec} · 更新 ${data.updated_at}`;
+      const feelTag = data.use_strategy_filter ? " · 已叠加体感参数" : "";
+      $("alert-eval-meta").textContent = `命中 ${data.total} 条 · ${topSec}${feelTag} · 更新 ${data.updated_at}`;
 
       if (!data.items?.length) {
         tbody.innerHTML = `<tr><td colspan="12" class="empty-cell">当前暂无标的命中预设买点条件</td></tr>`;
@@ -578,9 +580,9 @@
       }
       tbody.innerHTML = data.items
         .map(
-          (x) => `
+          (x, idx) => `
         <tr data-open-sym="${escHtml(x.symbol)}" data-open-name="${escHtml(x.name)}">
-          <td><span class="badge badge-buy">${escHtml(x.rule_name)}</span></td>
+          <td><button type="button" class="badge badge-buy alert-rule-btn" data-rule-idx="${idx}" title="点击查看该规则具体阈值">${escHtml(x.rule_name)} ?</button></td>
           <td>
             <div class="stock-cell">
               <span class="stock-name">${escHtml(x.name)}</span>
@@ -601,6 +603,15 @@
       `
         )
         .join("");
+      tbody.querySelectorAll(".alert-rule-btn[data-rule-idx]").forEach((btn) => {
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          const item = data.items[Number(btn.dataset.ruleIdx)];
+          if (item && typeof window.showAlertRuleModal === "function") {
+            window.showAlertRuleModal(item.rule_name, item.rule_spec, btn);
+          }
+        });
+      });
       bindStockClick(tbody);
     } catch (err) {
       if (isAuto && hasRows) {

@@ -143,6 +143,25 @@ class AccumulatorStore:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS v2_backtest_tasks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    status TEXT NOT NULL DEFAULT 'RUNNING',
+                    progress_pct INTEGER NOT NULL DEFAULT 0,
+                    strategy_id TEXT NOT NULL DEFAULT '01_first_yin',
+                    strategy_name TEXT NOT NULL DEFAULT '① 龙头首阴',
+                    source TEXT NOT NULL DEFAULT 'live',
+                    date_range TEXT NOT NULL DEFAULT '',
+                    params_json TEXT NOT NULL DEFAULT '{}',
+                    summary_json TEXT NOT NULL DEFAULT '{}',
+                    result_json TEXT NOT NULL DEFAULT '{}',
+                    error TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    finished_at TEXT NOT NULL DEFAULT ''
+                )
+                """
+            )
 
     def log_daily_regime(self, regime: dict[str, Any]) -> None:
         dt = str(regime.get("date") or "").strip()
@@ -667,5 +686,138 @@ class AccumulatorStore:
         with self._lock, self._connect() as conn:
             cur = conn.execute("DELETE FROM v2_positions WHERE id = ?", (pos_id,))
             return cur.rowcount > 0
+
+    # ------------------------------------------------------------
+    # Package B: Persistent Async Backtest Tasks
+    # ------------------------------------------------------------
+    def create_backtest_task(
+        self,
+        *,
+        strategy_id: str,
+        strategy_name: str,
+        source: str,
+        params: dict[str, Any],
+    ) -> int:
+        now_s = datetime.now(_CST).strftime("%Y-%m-%d %H:%M:%S")
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO v2_backtest_tasks
+                    (status, progress_pct, strategy_id, strategy_name, source, params_json, created_at)
+                VALUES ('RUNNING', 5, ?, ?, ?, ?, ?)
+                """,
+                (
+                    strategy_id,
+                    strategy_name,
+                    source,
+                    json.dumps(params, ensure_ascii=False),
+                    now_s,
+                ),
+            )
+            return int(cur.lastrowid or 0)
+
+    def update_backtest_task(
+        self,
+        task_id: int,
+        *,
+        status: str | None = None,
+        progress_pct: int | None = None,
+        date_range: str | None = None,
+        summary: dict[str, Any] | None = None,
+        result: dict[str, Any] | None = None,
+        error: str | None = None,
+    ) -> None:
+        fields = []
+        vals: list[Any] = []
+        if status is not None:
+            fields.append("status = ?")
+            vals.append(status)
+            if status in ("DONE", "FAILED"):
+                fields.append("finished_at = ?")
+                vals.append(datetime.now(_CST).strftime("%Y-%m-%d %H:%M:%S"))
+        if progress_pct is not None:
+            fields.append("progress_pct = ?")
+            vals.append(int(progress_pct))
+        if date_range is not None:
+            fields.append("date_range = ?")
+            vals.append(date_range)
+        if summary is not None:
+            fields.append("summary_json = ?")
+            vals.append(json.dumps(summary, ensure_ascii=False))
+        if result is not None:
+            fields.append("result_json = ?")
+            vals.append(json.dumps(result, ensure_ascii=False))
+        if error is not None:
+            fields.append("error = ?")
+            vals.append(error[:500])
+        if not fields:
+            return
+        vals.append(task_id)
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                f"UPDATE v2_backtest_tasks SET {', '.join(fields)} WHERE id = ?",
+                vals,
+            )
+
+    def list_backtest_tasks(self, limit: int = 30) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, status, progress_pct, strategy_id, strategy_name, source,
+                       date_range, params_json, summary_json, error, created_at, finished_at
+                FROM v2_backtest_tasks
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        out = []
+        for r in rows:
+            out.append(
+                {
+                    "id": r[0],
+                    "status": r[1],
+                    "progress_pct": r[2],
+                    "strategy_id": r[3],
+                    "strategy_name": r[4],
+                    "source": r[5],
+                    "date_range": r[6],
+                    "params": json.loads(r[7]) if r[7] else {},
+                    "summary": json.loads(r[8]) if r[8] else {},
+                    "error": r[9],
+                    "created_at": r[10],
+                    "finished_at": r[11],
+                }
+            )
+        return out
+
+    def get_backtest_task(self, task_id: int) -> dict[str, Any] | None:
+        with self._lock, self._connect() as conn:
+            r = conn.execute(
+                """
+                SELECT id, status, progress_pct, strategy_id, strategy_name, source,
+                       date_range, params_json, summary_json, result_json, error, created_at, finished_at
+                FROM v2_backtest_tasks
+                WHERE id = ?
+                """,
+                (task_id,),
+            ).fetchone()
+        if not r:
+            return None
+        return {
+            "id": r[0],
+            "status": r[1],
+            "progress_pct": r[2],
+            "strategy_id": r[3],
+            "strategy_name": r[4],
+            "source": r[5],
+            "date_range": r[6],
+            "params": json.loads(r[7]) if r[7] else {},
+            "summary": json.loads(r[8]) if r[8] else {},
+            "result": json.loads(r[9]) if r[9] else {},
+            "error": r[10],
+            "created_at": r[11],
+            "finished_at": r[12],
+        }
 
 
