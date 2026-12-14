@@ -27,6 +27,7 @@ from mzxstock.accumulator import (
     evaluate_position_exit,
     settle_pending_signals,
 )
+from mzxstock.accumulator.review import build_daily_review
 from mzxstock.backtest.engine import run_backtest, run_param_grid
 from mzxstock.config import BacktestParams, StrategyParams
 from mzxstock.data.akshare_provider import AKShareProvider
@@ -38,6 +39,7 @@ from mzxstock.intraday import (
     WebhookNotifier,
     detect_surges_from_intraday_ticks,
 )
+from mzxstock.news import NewsEngine, NewsPrefs
 from mzxstock.strategies import PriceBands, get_active_plugins, list_strategy_slots
 from mzxstock.strategy.anomaly import (
     detect_recent_multi_board,
@@ -56,6 +58,7 @@ _tencent_provider = TencentProvider()
 _akshare_provider = AKShareProvider()
 _accumulator_store = AccumulatorStore(_tencent_provider.cache_dir / "v2_accumulator.db")
 _webhook_notifier = WebhookNotifier(_tencent_provider.cache_dir / "v2_webhook_config.json")
+_news_engine = NewsEngine(_tencent_provider.cache_dir)
 _trainer_service = TrainerDataService(
     Path(__file__).resolve().parents[1] / "data" / "trainer_universe.json"
 )
@@ -174,6 +177,7 @@ async def security_middleware(request: Request, call_next):
         "/api/cache/status",
         "/api/v2/intraday/state",
         "/api/trainer/universe.js",
+        "/api/news/feed",
     }
     if path.startswith("/api/") and path not in _rate_exempt and not path.endswith("/mini"):
         base_limit = int(os.getenv("MZXSTOCK_RATE_LIMIT_PER_MIN", "240"))
@@ -1827,6 +1831,176 @@ def api_strategies_catalog():
     from mzxstock.strategies.catalog import STRATEGY_CATALOG
 
     return {"total": len(STRATEGY_CATALOG), "items": STRATEGY_CATALOG}
+
+
+# ============================================================
+# PACKAGE D: 今日新闻 (4层智能分级与持仓/热股匹配) + 每日复盘模块
+# ============================================================
+_SAMPLE_NEWS_ITEMS = [
+    {
+        "id": "sample_1",
+        "source": "同花顺快讯",
+        "title": "拓维信息签署重大算力合同，华为昇腾AI服务器订单放量",
+        "digest": "公司公告签署算力集群重大合同，华为昇腾生态与人工智能算力需求持续景气。",
+        "time": "2026-12-14 09:20:00",
+        "url": "",
+        "tags": ["算力", "华为"],
+        "stock_codes": ["002261"],
+        "is_important_src": True,
+    },
+    {
+        "id": "sample_2",
+        "source": "同花顺快讯",
+        "title": "央行宣布择机降准降息，支持科技与人工智能产业链高质量发展",
+        "digest": "宏观流动性保持合理充裕，重点支持半导体芯片、光模块CPO与智算中心建设。",
+        "time": "2026-12-14 08:45:00",
+        "url": "",
+        "tags": ["宏观", "半导体"],
+        "stock_codes": [],
+        "is_important_src": True,
+    },
+    {
+        "id": "sample_3",
+        "source": "新浪财经7×24",
+        "title": "大众交通获机构调研，智能网联与无人驾驶运营规模扩大",
+        "digest": "多家机构调研关注无人驾驶出租车商业化进展，短期板块关注度提升。",
+        "time": "2026-12-14 10:15:00",
+        "url": "",
+        "tags": ["无人驾驶"],
+        "stock_codes": ["600611"],
+        "is_important_src": False,
+    },
+]
+
+
+@app.get("/api/news/feed")
+def api_news_feed(
+    force: bool = False,
+    source: Literal["live", "sample"] = "live",
+):
+    holdings = _accumulator_store.list_positions(status="OPEN", limit=60)
+    hot_stocks: list[dict] = []
+    hot_industries: list[str] = []
+
+    if source == "sample":
+        for h in _sample_provider.get_hot_stocks(15):
+            hot_stocks.append({"symbol": h.symbol, "name": h.name, "sector": h.sector})
+        hot_industries = ["人工智能", "算力", "半导体", "华为", "机器人"]
+        return _news_engine.build_news_feed(
+            holdings=holdings,
+            hot_stocks=hot_stocks,
+            hot_industries=hot_industries,
+            force=force,
+            raw_override=_SAMPLE_NEWS_ITEMS,
+        )
+
+    try:
+        for h in _tencent_provider.get_hot_stocks(30):
+            hot_stocks.append({"symbol": h.symbol, "name": h.name, "sector": h.sector})
+    except Exception:
+        pass
+
+    # Only read already-warmed sector rank cache so homepage ticker responds in <1s
+    try:
+        cached_secs = _tencent_provider._cache_get("sector_rank:hy2:28") or _tencent_provider._cache_get("sector_rank:hy2:10")
+        if isinstance(cached_secs, list):
+            hot_industries = [str(s.get("name") or "") for s in cached_secs[:8] if s.get("name")]
+    except Exception:
+        hot_industries = []
+
+    return _news_engine.build_news_feed(
+        holdings=holdings,
+        hot_stocks=hot_stocks,
+        hot_industries=hot_industries,
+        force=force,
+    )
+
+
+@app.get("/api/news/prefs")
+def api_news_prefs_get():
+    return _news_engine.get_prefs().model_dump()
+
+
+@app.post("/api/news/prefs")
+def api_news_prefs_save(prefs: NewsPrefs):
+    saved = _news_engine.save_prefs(prefs)
+    return {"ok": True, "prefs": saved.model_dump()}
+
+
+@app.get("/api/review/daily")
+def api_review_daily(
+    strategy_id: str = "01_first_yin",
+    source: Literal["live", "sample"] = "live",
+):
+    sentiment_data = None
+    hot_sectors: list[dict] = []
+    hot_concepts: list[dict] = []
+
+    if source == "live":
+        try:
+            sentiment_data = _tencent_provider.get_sentiment_summary(force=False)
+        except Exception:
+            sentiment_data = None
+        try:
+            hot_sectors = _tencent_provider.get_sector_rank("hy2", count=10)
+        except Exception:
+            hot_sectors = []
+        try:
+            hot_concepts = _tencent_provider.get_sector_rank("gn", count=10)
+        except Exception:
+            hot_concepts = []
+
+    recent_sigs = _accumulator_store.get_all_signals(days=10, limit=120)
+    open_pos = _accumulator_store.list_positions(status="OPEN", limit=80)
+    need_syms = sorted({s["symbol"] for s in recent_sigs} | {p["symbol"] for p in open_pos})
+
+    quote_map: dict[str, float] = {}
+    if source == "live" and need_syms:
+        try:
+            qbatch = _tencent_provider.get_realtime_quotes_batch(need_syms[:50])
+            for sym, q in qbatch.items():
+                if float(q.get("close") or 0) > 0:
+                    quote_map[sym] = float(q["close"])
+        except Exception:
+            pass
+
+    kline_cache: dict[str, object] = {}
+
+    def _kline_lookup(sym: str):
+        if sym in kline_cache:
+            return kline_cache[sym]
+        try:
+            df = (
+                _sample_provider.get_kline(sym)
+                if source == "sample"
+                else _tencent_provider.get_kline(sym, days=35)
+            )
+        except Exception:
+            df = None
+        kline_cache[sym] = df
+        return df
+
+    def _price_lookup(sym: str) -> Optional[float]:
+        if sym in quote_map:
+            return quote_map[sym]
+        df = _kline_lookup(sym)
+        if df is not None and not df.empty:
+            px = float(df.iloc[-1]["close"])
+            if px > 0:
+                quote_map[sym] = px
+                return px
+        return None
+
+    return build_daily_review(
+        store=_accumulator_store,
+        sentiment_data=sentiment_data,
+        hot_sectors=hot_sectors,
+        hot_concepts=hot_concepts,
+        price_lookup=_price_lookup,
+        kline_lookup=_kline_lookup,
+        strategy_id=strategy_id,
+    )
+
 
 
 

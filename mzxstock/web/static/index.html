@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>mzxstock · 选股大盘与短线量化终端</title>
   <meta name="description" content="跟随资金与情绪的A股选股大盘、三级异动监控、资金抢筹与历史回测终端" />
-  <link rel="stylesheet" href="/static/styles.css?v=14" />
+  <link rel="stylesheet" href="/static/styles.css?v=21" />
 </head>
 <body>
   <header class="topbar">
@@ -47,6 +47,12 @@
         </button>
         <button class="nav-tab" data-tab="holdings" id="tab-holdings">
           <span class="nav-dot"></span>我的持仓
+        </button>
+        <button class="nav-tab" data-tab="news" id="tab-news">
+          <span class="nav-dot"></span>今日新闻
+        </button>
+        <button class="nav-tab" data-tab="review" id="tab-review">
+          <span class="nav-dot"></span>每日复盘
         </button>
         <button class="nav-tab" data-tab="anomaly" id="tab-anomaly">
           <span class="nav-dot"></span>资金与监管异动
@@ -342,6 +348,26 @@
           <div class="kpi-card kpi-filtered">
             <span class="kpi-label">风控过滤 (爆量/一字)</span>
             <strong class="kpi-value" id="kpi-filtered">0</strong>
+          </div>
+        </div>
+
+        <!-- Package D: 首页滚动快讯条（位于人气龙虎扫描池正上方） -->
+        <div class="home-news-ticker" id="home-news-ticker">
+          <div class="ticker-left">
+            <span class="ticker-live-dot"></span>
+            <span class="ticker-label">今日快讯</span>
+            <span class="badge badge-buy" id="ticker-level-badge">加载中</span>
+            <span class="ticker-sent-tag" id="ticker-sent-badge"></span>
+            <span class="ticker-match-tag hidden" id="ticker-match-badge"></span>
+          </div>
+          <div class="ticker-body" id="ticker-headline" title="点击进入「今日新闻」查看全部精准快讯">正在拉取同花顺 7×24 精准关联快讯...</div>
+          <div class="ticker-right">
+            <span class="muted mono" id="ticker-time">--:--</span>
+            <span class="muted mono" id="ticker-counter">0/0</span>
+            <button type="button" class="btn-ghost compact-btn" id="btn-ticker-prev" title="上一条">‹</button>
+            <button type="button" class="btn-ghost compact-btn" id="btn-ticker-next" title="下一条">›</button>
+            <button type="button" class="btn-ghost compact-btn" id="btn-ticker-refresh" title="刷新快讯">刷新</button>
+            <button type="button" class="btn-secondary compact-btn" id="btn-ticker-more">全部新闻</button>
           </div>
         </div>
 
@@ -1475,6 +1501,278 @@
           </div>
         </div>
       </section>
+
+      <!-- PACKAGE D1: 今日新闻 (4层引擎：精准匹配持仓/热股 + P0/P1/P2分级 + 去重频控 + 自定义偏好) -->
+      <section class="tab-panel" id="panel-news">
+        <div class="panel-box">
+          <div class="panel-header">
+            <div class="top-params-title-row">
+              <h3>今日新闻 · 四层精准关联引擎</h3>
+              <span class="badge badge-buy" id="news-briefing-title">早盘观察 / 盘后关联日报</span>
+            </div>
+            <div class="panel-actions">
+              <span class="muted" id="news-updated">--</span>
+              <button type="button" class="btn-ghost compact-btn" id="btn-news-toggle-prefs">自定义提醒配置</button>
+              <button type="button" class="btn-primary compact-btn" id="btn-news-refresh">立即刷新快讯</button>
+            </div>
+          </div>
+          <p class="news-briefing-bar" id="news-briefing-summary">正在接入同花顺 7×24 主源 + 新浪财经兜底，自动匹配「我的持仓」与「人气龙股扫描池」...</p>
+
+          <!-- Collapsible Layer-4 User Preferences Drawer -->
+          <div class="news-prefs-drawer hidden" id="news-prefs-drawer">
+            <form id="news-prefs-form" class="news-prefs-form">
+              <div class="news-prefs-row">
+                <label class="toggle-item"><input type="checkbox" id="np-p0" checked /> 启用 P0 紧急（持仓/重大合同/立案/宏观）</label>
+                <label class="toggle-item"><input type="checkbox" id="np-p1" checked /> 启用 P1 重要（热股/业绩/研报/行业政策）</label>
+                <label class="toggle-item"><input type="checkbox" id="np-p2" checked /> 启用 P2 普通快讯</label>
+                <label class="toggle-item"><input type="checkbox" id="np-chain" /> 启用产业链传导（如 算力→CPO/液冷）</label>
+                <label class="toggle-item"><input type="checkbox" id="np-only-matched" /> 仅保留命中持仓/热股/关键词/行业</label>
+              </div>
+              <div class="news-prefs-row">
+                <label>匹配范围
+                  <select id="np-scope">
+                    <option value="stock_only">仅个股精确匹配</option>
+                    <option value="stock_and_industry" selected>个股 + 热门行业匹配</option>
+                    <option value="all_with_chain">个股 + 行业 + 产业链传导</option>
+                  </select>
+                </label>
+                <label>免打扰起
+                  <input type="text" id="np-quiet-start" value="22:30" maxlength="5" style="width:74px" />
+                </label>
+                <label>免打扰止
+                  <input type="text" id="np-quiet-end" value="08:00" maxlength="5" style="width:74px" />
+                </label>
+                <label style="flex:1;min-width:220px;">自定义追踪关键词（逗号分隔）
+                  <input type="text" id="np-keywords" placeholder="华为,算力,AI,半导体" style="width:100%" />
+                </label>
+                <button type="submit" class="btn-primary compact-btn" id="btn-news-save-prefs">保存并重算</button>
+                <span class="muted" id="news-prefs-msg"></span>
+              </div>
+            </form>
+          </div>
+        </div>
+
+        <div class="kpi-strip">
+          <div class="kpi-card">
+            <span class="kpi-label">去重后留存快讯</span>
+            <strong class="kpi-value" id="news-kpi-total">0</strong>
+          </div>
+          <div class="kpi-card kpi-buy">
+            <span class="kpi-label">P0 紧急（持仓/重大）</span>
+            <strong class="kpi-value" id="news-kpi-p0">0</strong>
+          </div>
+          <div class="kpi-card kpi-strong">
+            <span class="kpi-label">P1 重要（热股/行业）</span>
+            <strong class="kpi-value" id="news-kpi-p1">0</strong>
+          </div>
+          <div class="kpi-card kpi-cand">
+            <span class="kpi-label">精准命中（持仓/热股/行业）</span>
+            <strong class="kpi-value" id="news-kpi-matched">0</strong>
+          </div>
+        </div>
+
+        <div class="panel-box">
+          <div class="panel-header">
+            <h3>实时精准关联快讯流</h3>
+            <div class="filter-pills" id="news-filter-pills">
+              <button class="pill active" data-nf="ALL">全部</button>
+              <button class="pill" data-nf="MATCHED">仅看精准命中</button>
+              <button class="pill" data-nf="P0">P0 紧急</button>
+              <button class="pill" data-nf="P1">P1 重要</button>
+              <button class="pill" data-nf="P2">P2 普通</button>
+            </div>
+          </div>
+          <div class="news-list-wrap" id="news-list-wrap">
+            <div class="empty-cell">切换到此页签自动加载今日精准快讯...</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- PACKAGE D2: 每日复盘 (策略维度应买未买/应卖未卖 + 今日大盘/行业/龙头整体复盘) -->
+      <section class="tab-panel" id="panel-review">
+        <div class="panel-box">
+          <div class="panel-header">
+            <div class="top-params-title-row">
+              <h3>每日复盘 · 策略执行回溯 &amp; 全市场主线复盘</h3>
+              <span class="badge badge-strong" id="rev-date-badge">--</span>
+            </div>
+            <div class="panel-actions">
+              <select id="rev-strategy-select" class="compact-select">
+                <option value="01_first_yin">策略视角：① 龙头首阴</option>
+                <option value="ALL">策略视角：全部已激活策略</option>
+              </select>
+              <span class="muted" id="rev-updated">--</span>
+              <button type="button" class="btn-primary compact-btn" id="btn-rev-refresh">刷新今日复盘</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Section 1: 策略维度复盘 -->
+        <div class="kpi-strip">
+          <div class="kpi-card">
+            <span class="kpi-label">近期「应买未买」信号</span>
+            <strong class="kpi-value" id="rev-kpi-missed">0</strong>
+          </div>
+          <div class="kpi-card kpi-buy">
+            <span class="kpi-label">踏空盈利 / 幸免回撤</span>
+            <strong class="kpi-value" id="rev-kpi-split">0 / 0</strong>
+          </div>
+          <div class="kpi-card kpi-strong">
+            <span class="kpi-label">错失平均盈亏</span>
+            <strong class="kpi-value" id="rev-kpi-avg">--</strong>
+          </div>
+          <div class="kpi-card kpi-filtered">
+            <span class="kpi-label">持仓「应卖未卖」预警</span>
+            <strong class="kpi-value" id="rev-kpi-unacted">0</strong>
+          </div>
+        </div>
+
+        <div class="review-two-col">
+          <div class="panel-box">
+            <div class="panel-header">
+              <h3>① 策略维度 · 昨日/近期「应买未买」追踪</h3>
+              <span class="muted">系统曾触发实盘买点信号，但未在持仓中买入的标的现价对比</span>
+            </div>
+            <div class="table-wrap full-page-table">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>触发日/时间</th>
+                    <th>标的</th>
+                    <th>色标/猛拉</th>
+                    <th>信号买价</th>
+                    <th>最新价</th>
+                    <th>错失盈亏</th>
+                    <th>复盘定性</th>
+                  </tr>
+                </thead>
+                <tbody id="rev-missed-tbody">
+                  <tr><td colspan="7" class="empty-cell">切换到此页签自动加载...</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="panel-box">
+            <div class="panel-header">
+              <h3>② 策略维度 · 持仓「应卖未卖」X3 预警回溯</h3>
+              <span class="muted">当前在仓且已触发 X3 止损/高位回撤/破均线卖点提醒的持仓</span>
+            </div>
+            <div class="table-wrap full-page-table">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>标的</th>
+                    <th>买入成本</th>
+                    <th>现价/浮盈</th>
+                    <th>高点回撤</th>
+                    <th>X3 卖出建议</th>
+                  </tr>
+                </thead>
+                <tbody id="rev-unacted-tbody">
+                  <tr><td colspan="5" class="empty-cell">暂无触发 X3 卖点未执行的持仓</td></tr>
+                </tbody>
+              </table>
+            </div>
+
+            <div class="panel-header" style="margin-top:12px;">
+              <h3>近期已平仓交易归档</h3>
+            </div>
+            <div class="table-wrap compact-table">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>标的</th>
+                    <th>买入</th>
+                    <th>卖出</th>
+                    <th>实现盈亏</th>
+                    <th>原因</th>
+                  </tr>
+                </thead>
+                <tbody id="rev-closed-tbody">
+                  <tr><td colspan="5" class="empty-cell">暂无已平仓记录</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <!-- Section 2: 今日整体复盘（大盘 · 行业 · 龙头） -->
+        <div class="panel-box">
+          <div class="panel-header">
+            <h3>③ 今日整体复盘 · 大盘定调（股/金象限）</h3>
+            <span class="badge badge-buy" id="rev-regime-badge">--</span>
+          </div>
+          <div class="rev-market-summary" id="rev-market-summary">加载大盘股/金象限与情绪数据中...</div>
+        </div>
+
+        <div class="review-two-col">
+          <div class="panel-box">
+            <div class="panel-header">
+              <h3>今日领涨行业主线 Top 8 (二级行业)</h3>
+            </div>
+            <div class="table-wrap compact-table">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>行业</th>
+                    <th>今日涨幅</th>
+                    <th>3日涨幅</th>
+                    <th>领涨股</th>
+                  </tr>
+                </thead>
+                <tbody id="rev-ind-tbody">
+                  <tr><td colspan="4" class="empty-cell">加载中...</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="panel-box">
+            <div class="panel-header">
+              <h3>今日领涨热点概念 Top 8</h3>
+            </div>
+            <div class="table-wrap compact-table">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>概念题材</th>
+                    <th>今日涨幅</th>
+                    <th>3日涨幅</th>
+                    <th>领涨股</th>
+                  </tr>
+                </thead>
+                <tbody id="rev-con-tbody">
+                  <tr><td colspan="4" class="empty-cell">加载中...</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel-box">
+          <div class="panel-header">
+            <h3>今日核心龙头 · 10模型并行唱票共识 Top 5</h3>
+            <button type="button" class="btn-secondary compact-btn" id="btn-rev-goto-vote">去策略中枢重新唱票</button>
+          </div>
+          <div class="table-wrap compact-table">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>排名</th>
+                  <th>龙头标的</th>
+                  <th>共鸣票数</th>
+                  <th>现价/涨幅</th>
+                  <th>核心推荐理由</th>
+                </tr>
+              </thead>
+              <tbody id="rev-leaders-tbody">
+                <tr><td colspan="5" class="empty-cell">暂无今日唱票记录 · 可点击右侧前往策略中枢一键运行 10 模型唱票</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
     </main>
   </div>
 
@@ -1501,11 +1799,12 @@
   <!-- Sprint 2 Floating 3-Color Toast Alert Stack -->
   <div id="v2-toast-stack" class="v2-toast-stack" aria-live="assertive"></div>
 
-  <script src="/static/app.js?v=20"></script>
-  <script src="/static/hover_preview.js?v=20"></script>
-  <script src="/static/modules.js?v=20"></script>
-  <script src="/static/v2hub.js?v=20"></script>
-  <script src="/static/pkg_b.js?v=20"></script>
-  <script src="/static/pkg_c.js?v=20"></script>
+  <script src="/static/app.js?v=21"></script>
+  <script src="/static/hover_preview.js?v=21"></script>
+  <script src="/static/modules.js?v=21"></script>
+  <script src="/static/v2hub.js?v=21"></script>
+  <script src="/static/pkg_b.js?v=21"></script>
+  <script src="/static/pkg_c.js?v=21"></script>
+  <script src="/static/pkg_d.js?v=21"></script>
 </body>
 </html>

@@ -944,6 +944,201 @@ def test_rate_limit_exemptions_and_bucket_isolation(monkeypatch):
     _rate_buckets.clear()
 
 
+def test_package_a_board_regex_mini_and_historical_intraday():
+    """Package A: concept board regex accepts alphanumeric codes, /mini & /intraday-day work."""
+    from mzxstock.web.app import BOARD_CODE_RE
+
+    assert BOARD_CODE_RE.fullmatch("pt020101")
+    assert BOARD_CODE_RE.fullmatch("bk0912345")
+    assert BOARD_CODE_RE.fullmatch("gn88551234")
+    assert not BOARD_CODE_RE.fullmatch("../../etc")
+
+    client = TestClient(app)
+    r_mini = client.get("/api/stock/600611/mini?source=sample")
+    assert r_mini.status_code == 200
+    mini = r_mini.json()
+    assert mini["symbol"] == "600611"
+    assert len(mini["kline5"]) == 5
+    assert "ticks" in mini["intraday"]
+
+    r_day = client.get("/api/stock/600611/intraday-day?date=2026-12-01&source=sample")
+    assert r_day.status_code == 200
+    day_data = r_day.json()
+    assert day_data["date"] == "2026-12-01"
+    assert day_data["is_historical"] is True
+    assert client.get("/api/stock/600611/intraday-day?date=bad-date&source=sample").status_code == 400
+
+
+def test_package_b_search_enriched_holdings_and_backtest_tasks():
+    """Package B: stock autocomplete search, enriched holdings view, and persisted backtest tasks."""
+    client = TestClient(app)
+
+    # 1. Stock search by Chinese name & code
+    r_s = client.get("/api/stocks/search?q=拓维")
+    assert r_s.status_code == 200
+    items = r_s.json()["items"]
+    assert any(x["symbol"] == "002261" for x in items)
+
+    # 2. Enriched holdings view
+    r_h = client.get("/api/holdings/enriched?source=sample")
+    assert r_h.status_code == 200
+    hd = r_h.json()
+    assert "open_positions" in hd and "closed_positions" in hd
+
+    # 3. Persisted backtest task lifecycle
+    r_bt = client.post(
+        "/api/backtest/tasks",
+        json={"source": "sample", "strategy_id": "01_first_yin", "strategy_name": "① 龙头首阴"},
+    )
+    assert r_bt.status_code == 200
+    task = r_bt.json()
+    assert task["status"] == "DONE"
+    assert task["progress_pct"] == 100
+    assert task["summary"]["pool_size"] >= 1
+
+    r_list = client.get("/api/backtest/tasks")
+    assert r_list.status_code == 200
+    assert any(t["id"] == task["id"] for t in r_list.json()["items"])
+
+    r_det = client.get(f"/api/backtest/tasks/{task['id']}")
+    assert r_det.status_code == 200
+    assert "report" in r_det.json()["result"]
+
+
+def test_package_c_voting_paper_trading_and_catalog():
+    """Package C: 10-model parallel voting Top 5, AI virtual paper trading, and 43-strategy catalog."""
+    client = TestClient(app)
+
+    # 1. 10-model voting
+    r_v = client.post("/api/v2/voting/run", json={"source": "sample"})
+    assert r_v.status_code == 200
+    vd = r_v.json()
+    assert len(vd["models"]) == 10
+    assert len(vd["top5"]) >= 1
+    assert "/10" in vd["top5"][0]["votes_label"]
+
+    r_vl = client.get("/api/v2/voting/latest")
+    assert r_vl.status_code == 200
+    assert r_vl.json()["latest"] is not None
+
+    # 2. AI virtual paper trading cycle & reports
+    r_p = client.post("/api/v2/paper/run", json={"source": "sample"})
+    assert r_p.status_code == 200
+    pd = r_p.json()
+    assert len(pd["report"]["scoreboard"]) == 10
+
+    r_pr = client.get("/api/v2/paper/reports")
+    assert r_pr.status_code == 200
+    assert r_pr.json()["latest"] is not None
+
+    # 3. Complete strategy knowledge catalog
+    r_cat = client.get("/api/strategies/catalog")
+    assert r_cat.status_code == 200
+    cat = r_cat.json()
+    assert cat["total"] >= 36
+    assert len(cat["items"]) == cat["total"]
+
+
+def test_package_d_news_engine_and_daily_review(tmp_path):
+    """Package D: 4-layer news engine (match/grade/dedup/cooldown/noise) + daily review + UI tabs."""
+    from mzxstock.news import NewsEngine, NewsPrefs
+
+    eng = NewsEngine(tmp_path / "news_cache")
+    eng.save_prefs(NewsPrefs(enable_chain=True, custom_keywords=["华为", "算力"]))
+    raw = [
+        {
+            "id": "n1",
+            "source": "同花顺快讯",
+            "title": "拓维信息签署重大合同，业绩预增超预期",
+            "digest": "拓维信息公告签署重大合同",
+            "time": "2026-12-14 09:30:00",
+            "url": "https://example.com/1",
+            "stock_codes": ["002261"],
+            "is_important_src": True,
+        },
+        {
+            "id": "n1_dup",
+            "source": "新浪财经",
+            "title": "拓维信息签署重大合同，业绩预增超预期！",
+            "digest": "重复快讯应被去重合并",
+            "time": "2026-12-14 09:31:00",
+            "url": "",
+            "stock_codes": ["002261"],
+            "is_important_src": False,
+        },
+        {
+            "id": "n2_p0_2nd",
+            "source": "同花顺快讯",
+            "title": "拓维信息核心技术突破发布新一代昇腾产品",
+            "digest": "同股第二条P0应触发24h频控标记",
+            "time": "2026-12-14 10:00:00",
+            "url": "",
+            "stock_codes": ["002261"],
+            "is_important_src": True,
+        },
+        {
+            "id": "n3_noise",
+            "source": "广告",
+            "title": "限时优惠点击领取免费诊股",
+            "digest": "广告推广免责声明",
+            "time": "2026-12-14 10:05:00",
+            "url": "",
+            "stock_codes": [],
+            "is_important_src": False,
+        },
+        {
+            "id": "n4_chain",
+            "source": "同花顺快讯",
+            "title": "海外光模块CPO需求持续放量，行业研报看好",
+            "digest": "CPO光模块受益算力产业链",
+            "time": "2026-12-14 10:20:00",
+            "url": "",
+            "stock_codes": [],
+            "is_important_src": False,
+        },
+    ]
+    feed = eng.build_news_feed(
+        holdings=[{"symbol": "002261", "name": "拓维信息"}],
+        hot_stocks=[{"symbol": "600611", "name": "大众交通", "sector": "算力"}],
+        hot_industries=["算力"],
+        raw_override=raw,
+    )
+    # Noise filtered & duplicate merged -> 3 items remain
+    assert feed["counts"]["total"] == 3
+    assert feed["counts"]["p0"] == 2
+    by_id = {x["id"]: x for x in feed["items"]}
+    assert by_id["n1"]["is_holding_hit"] is True
+    assert by_id["n1"]["level"] == "P0"
+    assert by_id["n1"]["sentiment"] == "利好"
+    assert by_id["n1"]["merged_count"] == 2
+    assert by_id["n2_p0_2nd"]["cooled_down"] is True
+    assert any("CPO" in c for c in by_id["n4_chain"]["matched_chains"])
+
+    # API routes & UI wiring
+    client = TestClient(app)
+    r_nf = client.get("/api/news/feed?source=sample")
+    assert r_nf.status_code == 200
+    assert r_nf.json()["counts"]["total"] >= 1
+    assert len(r_nf.json()["ticker"]) >= 1
+
+    r_np = client.get("/api/news/prefs")
+    assert r_np.status_code == 200
+    r_save = client.post("/api/news/prefs", json=r_np.json())
+    assert r_save.status_code == 200 and r_save.json()["ok"] is True
+
+    r_rev = client.get("/api/review/daily?source=sample")
+    assert r_rev.status_code == 200
+    rev = r_rev.json()
+    assert "strategy_review" in rev and "market_review" in rev
+
+    html = client.get("/").text
+    assert 'id="home-news-ticker"' in html
+    assert 'id="tab-news"' in html and 'id="panel-news"' in html
+    assert 'id="tab-review"' in html and 'id="panel-review"' in html
+    assert 'id="tab-holdings"' in html and 'id="panel-holdings"' in html
+
+
+
 
 
 
