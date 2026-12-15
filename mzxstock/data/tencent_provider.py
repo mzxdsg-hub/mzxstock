@@ -1543,6 +1543,108 @@ class TencentProvider:
             self._write_cache(cache_key, normalized)
         return normalized
 
+    def get_recent_trading_dates(self, n: int = 12) -> list[str]:
+        """Return the latest `n` A-share trading dates in YYYYMMDD format (ascending)."""
+        try:
+            df = self.get_kline("600519", days=max(25, n + 10))
+            if df is not None and not df.empty:
+                dates = [str(d).replace("-", "")[:8] for d in df["date"].tail(n).tolist()]
+                if len(dates) >= min(n, 3):
+                    return dates
+        except Exception:
+            pass
+        # Fallback: recent weekdays in CST
+        out: list[str] = []
+        cur = datetime.now(_CST)
+        while len(out) < n:
+            if cur.weekday() < 5:
+                out.append(cur.strftime("%Y%m%d"))
+            cur -= timedelta(days=1)
+        return list(reversed(out))
+
+    def get_ths_daily_limit_pools(self, trade_date: str) -> dict:
+        """
+        Fetch Tonghuashun official daily limit-up pool (收盘涨停) + open-limit pool (盘中炸板).
+        - Historical closed trading days are permanently cached on disk (0 upstream hits on repeat).
+        - Today's trading session is cached for 3 minutes, and locked after 15:05 CST.
+        """
+        d8 = str(trade_date).replace("-", "").strip()[:8]
+        now_cst = datetime.now(_CST)
+        today8 = now_cst.strftime("%Y%m%d")
+        is_closed_day = (d8 < today8) or (d8 == today8 and (now_cst.hour > 15 or (now_cst.hour == 15 and now_cst.minute >= 5)))
+
+        cache_path = self.cache_dir / f"ths_limit_pool_{d8}.json"
+        if cache_path.exists():
+            try:
+                cached = json.loads(cache_path.read_text(encoding="utf-8"))
+                if isinstance(cached, dict) and cached.get("date") == d8:
+                    if is_closed_day and cached.get("closed_locked"):
+                        return cached
+                    mtime = datetime.fromtimestamp(cache_path.stat().st_mtime)
+                    if datetime.now() - mtime <= timedelta(minutes=3):
+                        return cached
+            except Exception:
+                pass
+
+        ths_headers = {
+            "Referer": "https://data.10jqka.com.cn/datacenterph/limitup/limtupInfo.html",
+            "Origin": "https://data.10jqka.com.cn",
+        }
+        fields = "199112,10,9001,330323,330324,330325,9002,330329,133971,133970,1968584,3475914,9003,9004"
+
+        def _fetch_ep(ep: str) -> list[dict]:
+            rows: list[dict] = []
+            page = 1
+            while page <= 5:
+                url = (
+                    f"https://data.10jqka.com.cn/dataapi/limit_up/{ep}"
+                    f"?page={page}&limit=200&field={fields}"
+                    f"&filter=HS,GEM2STAR,ST&date={d8}&order_field=330324&order_type=0"
+                )
+                r = self._gentle_get(url, timeout=8, extra_headers=ths_headers)
+                obj = r.json()
+                if obj.get("status_code") != 0:
+                    break
+                data = obj.get("data") or {}
+                info = data.get("info") or []
+                for it in info:
+                    code = str(it.get("code") or "").strip()
+                    if not code:
+                        continue
+                    rows.append(
+                        {
+                            "symbol": code,
+                            "name": str(it.get("name") or "").strip(),
+                            "reason": str(it.get("reason_type") or "").strip(),
+                            "limit_up_type": str(it.get("limit_up_type") or "").strip(),
+                            "open_num": int(it.get("open_num") or 0),
+                            "is_new": int(it.get("is_new") or 0),
+                            "high_days": str(it.get("high_days") or "").strip(),
+                            "change_rate": round(self._parse_float(it.get("change_rate")), 2),
+                            "turnover_rate": round(self._parse_float(it.get("turnover_rate")), 2),
+                        }
+                    )
+                pg = data.get("page") or {}
+                if page >= int(pg.get("count") or 1):
+                    break
+                page += 1
+            return rows
+
+        limit_up = _fetch_ep("limit_up_pool")
+        open_limit = _fetch_ep("open_limit_pool")
+        payload = {
+            "date": d8,
+            "closed_locked": bool(is_closed_day and (limit_up or open_limit)),
+            "limit_up": limit_up,
+            "open_limit": open_limit,
+        }
+        if limit_up or open_limit:
+            try:
+                cache_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            except Exception:
+                pass
+        return payload
+
     @staticmethod
     def _compute_intraday_turnover_progress(
         trade_date: str, now_cst: Optional[datetime] = None

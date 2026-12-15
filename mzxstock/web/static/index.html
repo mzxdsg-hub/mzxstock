@@ -651,12 +651,21 @@
           <div class="panel-header">
             <div class="bt-control-inline">
               <h3>1.1.5 最近多板监控</h3>
-              <label class="inline-field">近 <input type="number" id="mb-days" class="param-num compact" min="3" max="10" value="5" /> 日内</label>
-              <label class="inline-field">至少 <input type="number" id="mb-min" class="param-num compact" min="2" max="10" value="3" /> 板</label>
-              <select id="mb-mode" class="compact-select">
-                <option value="limit_up" selected>按各板块真实涨停板 (主板/双创/北交所)</option>
-                <option value="pct_996">统一按收盘涨幅 &gt; 9.96%</option>
+              <label class="inline-field">近 <input type="number" id="mb-days" class="param-num compact" min="3" max="20" value="5" /> 日内</label>
+              <select id="mb-op" class="compact-select" aria-label="比较方式">
+                <option value="gte" selected>至少</option>
+                <option value="eq">等于</option>
               </select>
+              <label class="inline-field"><input type="number" id="mb-min" class="param-num compact" min="2" max="20" value="3" /> 板</label>
+              <select id="mb-mode" class="compact-select">
+                <option value="limit_up" selected>收盘真实涨停 (不含炸板)</option>
+                <option value="touched">盘中曾封板 (含炸板 · 同花顺口径)</option>
+                <option value="pct_996">统一按收盘涨幅 ≥ 9.96%</option>
+              </select>
+              <label class="toggle-item" style="font-size:12px;">
+                <input type="checkbox" id="mb-ex-st-bj" checked />
+                <span>剔除ST/北交所</span>
+              </label>
             </div>
             <div class="panel-actions">
               <span class="muted" id="mb-meta">--</span>
@@ -1801,7 +1810,7 @@
 
   <script src="/static/app.js?v=21"></script>
   <script src="/static/hover_preview.js?v=21"></script>
-  <script src="/static/modules.js?v=21"></script>
+  <script src="/static/modules.js?v=22"></script>
   <script src="/static/v2hub.js?v=21"></script>
   <script src="/static/pkg_b.js?v=21"></script>
   <script src="/static/pkg_c.js?v=21"></script>

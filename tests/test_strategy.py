@@ -1138,6 +1138,76 @@ def test_package_d_news_engine_and_daily_review(tmp_path):
     assert 'id="tab-holdings"' in html and 'id="panel-holdings"' in html
 
 
+def test_multi_board_full_market_ths_pool_and_touched_mode(monkeypatch):
+    """Multi-board scan supports touched (含炸板), eq/gte, ST/BJ filtering, and THS daily pool aggregation."""
+    import pandas as pd
+    from mzxstock.strategy.anomaly import detect_recent_multi_board
+    from mzxstock.web.app import _tencent_provider
+
+    # 1. Unit check: touched vs limit_up and eq vs gte
+    df = pd.DataFrame(
+        [
+            {"date": "2026-12-01", "open": 10.0, "high": 10.2, "low": 9.9, "close": 10.0, "volume": 1000},
+            {"date": "2026-12-02", "open": 10.0, "high": 11.0, "low": 10.0, "close": 11.0, "volume": 2000},  # sealed LU
+            {"date": "2026-12-03", "open": 11.0, "high": 12.1, "low": 10.8, "close": 11.2, "volume": 3000},  # bombed board!
+            {"date": "2026-12-04", "open": 11.1, "high": 11.4, "low": 10.9, "close": 11.0, "volume": 1500},
+            {"date": "2026-12-05", "open": 11.0, "high": 11.3, "low": 10.8, "close": 11.1, "volume": 1200},
+        ]
+    )
+    assert detect_recent_multi_board(df, "600001", "测试股", window_days=5, min_boards=2, mode="limit_up") is None
+    res_t = detect_recent_multi_board(df, "600001", "测试股", window_days=5, min_boards=2, mode="touched", match_op="eq")
+    assert res_t is not None and res_t["boards_in_window"] == 2
+    assert detect_recent_multi_board(df, "600001", "测试股", window_days=5, min_boards=3, mode="touched", match_op="eq") is None
+
+    # 2. API check: THS daily pool aggregation counts full market without top-35 truncation
+    monkeypatch.setattr(_tencent_provider, "get_recent_trading_dates", lambda n=10: ["20261211", "20261214", "20261215"][:n])
+    monkeypatch.setattr(
+        _tencent_provider,
+        "get_market_snapshot",
+        lambda: [
+            {"symbol": "600343", "name": "航天动力", "close": 14.84, "pct_chg": -1.2, "speed": 0.0, "amplitude_pct": 4.2, "turnover_rate": 6.5, "float_mcap": 94.0, "main_net_inflow_yi": -0.2, "pct_5d": -3.0, "pct_10d": 12.0, "pct_20d": 18.0},
+            {"symbol": "000001", "name": "ST测试", "close": 5.0, "pct_chg": 5.0, "speed": 0.0, "amplitude_pct": 5.0, "turnover_rate": 3.0, "float_mcap": 20.0, "main_net_inflow_yi": 0.1, "pct_5d": 10.0, "pct_10d": 15.0, "pct_20d": 15.0},
+            {"symbol": "600171", "name": "上海贝岭", "close": 25.54, "pct_chg": 9.9, "speed": 0.0, "amplitude_pct": 8.0, "turnover_rate": 11.0, "float_mcap": 180.0, "main_net_inflow_yi": 1.2, "pct_5d": 22.0, "pct_10d": 32.0, "pct_20d": 35.0},
+        ],
+    )
+    fake_pools = {
+        "20261211": {
+            "date": "20261211",
+            "limit_up": [{"symbol": "600171", "name": "上海贝岭", "reason": "半导体芯片", "is_new": 0}, {"symbol": "000001", "name": "ST测试", "reason": "ST", "is_new": 0}],
+            "open_limit": [{"symbol": "600343", "name": "航天动力", "reason": "商业航天", "is_new": 0}],
+        },
+        "20261214": {
+            "date": "20261214",
+            "limit_up": [{"symbol": "600343", "name": "航天动力", "reason": "液体火箭", "is_new": 0}, {"symbol": "600171", "name": "上海贝岭", "reason": "半导体芯片", "is_new": 0}, {"symbol": "000001", "name": "ST测试", "reason": "ST", "is_new": 0}],
+            "open_limit": [],
+        },
+        "20261215": {
+            "date": "20261215",
+            "limit_up": [{"symbol": "600171", "name": "上海贝岭", "reason": "半导体芯片", "is_new": 0}],
+            "open_limit": [],
+        },
+    }
+    monkeypatch.setattr(_tencent_provider, "get_ths_daily_limit_pools", lambda d8: fake_pools[d8])
+    monkeypatch.setattr(_tencent_provider, "get_ths_hot_meta_map", lambda: {})
+    monkeypatch.setattr(_tencent_provider, "get_kline", lambda sym, days=35: df)
+
+    client = TestClient(app)
+    # touched + eq 2 + exclude ST -> only 600343 (1 bombed + 1 sealed = 2; 600171 has 3; 000001 is ST)
+    r = client.get("/api/multi-board?window_days=3&min_boards=2&mode=touched&match_op=eq&exclude_st_bj=true")
+    assert r.status_code == 200
+    data = r.json()
+    assert data["total"] == 1
+    assert data["items"][0]["symbol"] == "600343"
+    assert data["items"][0]["reason_placeholder"] == "液体火箭"
+    assert data["items"][0]["board_dates"] == ["12-11(炸)", "12-14(封)"]
+
+    # touched + gte 2 + exclude ST -> both 600171 (3 boards) and 600343 (2 boards)
+    r2 = client.get("/api/multi-board?window_days=3&min_boards=2&mode=touched&match_op=gte&exclude_st_bj=true")
+    assert r2.status_code == 200
+    assert [x["symbol"] for x in r2.json()["items"]] == ["600171", "600343"]
+
+
+
 
 
 

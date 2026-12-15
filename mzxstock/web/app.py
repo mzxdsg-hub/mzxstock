@@ -841,91 +841,292 @@ def api_stock_intraday_day(
 
 
 # ============================================================
-# 1.1.5 最近多板（5日内3日收盘涨停 / >9.96%）
+# 1.1.5 最近多板（全市场同花顺每日涨停池/炸板池聚合 + K线核验）
 # ============================================================
 @app.get("/api/multi-board")
 def api_multi_board(
     window_days: int = 5,
     min_boards: int = 3,
-    mode: Literal["limit_up", "pct_996"] = "limit_up",
+    mode: Literal["limit_up", "touched", "pct_996"] = "limit_up",
+    match_op: Literal["gte", "eq"] = "gte",
+    exclude_st_bj: bool = True,
 ):
-    window_days = max(3, min(10, window_days))
+    window_days = max(3, min(20, window_days))
     min_boards = max(2, min(window_days, min_boards))
     try:
         snapshot = _tencent_provider.get_market_snapshot()
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"拉取全市场快照失败: {exc}")
 
-    # Top ~35 stocks by 5-day return cover all realistic candidates for >=3 boards in 5 days
-    candidates = sorted(snapshot, key=lambda x: x["pct_5d"], reverse=True)[:35]
-    benchmarks = _load_benchmarks()
+    snap_map = {x["symbol"]: x for x in snapshot}
+    ind_map = {x["symbol"]: x["industry"] for x in _get_stock_search_index()}
     ths_meta = _tencent_provider.get_ths_hot_meta_map()
+
+    def _is_excluded(sym: str, name: str) -> bool:
+        if not exclude_st_bj:
+            return False
+        if "ST" in (name or "").upper():
+            return True
+        if sym.startswith(("8", "4", "92")):
+            return True
+        return False
+
+    # 1) Fetch THS official daily limit-up + open-limit (炸板) pools over exact last `window_days` trading days
+    trading_dates = _tencent_provider.get_recent_trading_dates(window_days)
+    lu_dates: dict[str, set[str]] = defaultdict(set)
+    touched_dates: dict[str, set[str]] = defaultdict(set)
+    pool_reason: dict[str, str] = {}
+    pool_name: dict[str, str] = {}
+    pool_has_data = False
+
+    def _fetch_pool_day(d8: str) -> dict:
+        try:
+            return _tencent_provider.get_ths_daily_limit_pools(d8)
+        except Exception:
+            return {"date": d8, "limit_up": [], "open_limit": []}
+
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        day_pools = list(ex.map(_fetch_pool_day, trading_dates))
+
+    for dp in day_pools:
+        d8 = str(dp.get("date") or "")
+        for it in dp.get("limit_up") or []:
+            if it.get("is_new"):
+                continue
+            sym = it["symbol"]
+            nm = it.get("name") or ""
+            pool_has_data = True
+            lu_dates[sym].add(d8)
+            touched_dates[sym].add(d8)
+            if nm:
+                pool_name[sym] = nm
+            if it.get("reason"):
+                pool_reason[sym] = it["reason"]
+        for it in dp.get("open_limit") or []:
+            if it.get("is_new"):
+                continue
+            sym = it["symbol"]
+            nm = it.get("name") or ""
+            pool_has_data = True
+            touched_dates[sym].add(d8)
+            if nm and sym not in pool_name:
+                pool_name[sym] = nm
+            if it.get("reason") and sym not in pool_reason:
+                pool_reason[sym] = it["reason"]
+
+    benchmarks = _load_benchmarks()
     hits: list[dict] = []
 
-    def _check_one(item: dict) -> Optional[dict]:
-        sym = item["symbol"]
-        try:
-            kdf = _tencent_provider.get_kline(sym, days=45)
-            mb = detect_recent_multi_board(
-                kdf,
-                symbol=sym,
-                name=item["name"],
-                window_days=window_days,
-                min_boards=min_boards,
-                mode=mode,
+    def _fast_anomaly_from_snap(item: dict, sym: str, name: str) -> tuple[str, str]:
+        is_20 = sym.startswith(("300", "301", "688", "689"))
+        is_bj = sym.startswith(("8", "4", "92"))
+        if item["pct_10d"] >= 95.0:
+            return "SEVERE", "疑似严重异动"
+        reg_line = 30.0 if (is_20 or is_bj) else 20.0
+        if item["pct_5d"] >= reg_line * 1.15:
+            return "REGULATORY", "疑似监管异动"
+        amp_line = 30.0 if (is_20 or is_bj) else 15.0
+        tr_line = 30.0 if is_20 else 20.0
+        if abs(item["pct_chg"]) >= (15.0 if (is_20 or is_bj) else 9.5) or item["amplitude_pct"] >= amp_line or item["turnover_rate"] >= tr_line:
+            return "LHB", "龙虎榜异动"
+        return "NONE", "正常"
+
+    def _build_hit_from_kdf(
+        sym: str,
+        item: dict,
+        kdf,
+        *,
+        boards_override: Optional[int] = None,
+        consec_override: Optional[int] = None,
+        board_tags: Optional[list[str]] = None,
+    ) -> dict:
+        name = item["name"]
+        t_info = ths_meta.get(sym) or {}
+        ths_reason = (
+            pool_reason.get(sym)
+            or t_info.get("analyse_title")
+            or ("+".join(t_info.get("concept_tags") or []) if t_info.get("concept_tags") else "")
+            or "待接入归因"
+        )
+        spark: list[float] = []
+        pct_3d = 0.0
+        pct_5d = item["pct_5d"]
+        pct_10d = item["pct_10d"]
+        pct_20d = item["pct_20d"]
+        anom_level, anom_label = _fast_anomaly_from_snap(item, sym, name)
+        consec = consec_override or 0
+
+        if kdf is not None and not kdf.empty and len(kdf) >= 3:
+            try:
+                _, bcode = get_board_and_benchmark(sym, name)
+                anom = evaluate_stock_anomaly(kdf, benchmarks.get(bcode), symbol=sym, name=name)
+                anom_level = anom.highest_level
+                anom_label = anom.highest_label
+                pct_3d = anom.pct_3d
+                pct_5d = anom.pct_5d
+                pct_10d = anom.pct_10d
+                pct_20d = anom.pct_20d
+                if consec_override is None:
+                    consec = anom.consecutive_lu_days
+                spark = [round(float(x), 2) for x in kdf["close"].tail(15).tolist()]
+            except Exception:
+                pass
+
+        return {
+            "symbol": sym,
+            "name": name,
+            "close": item["close"],
+            "pct_chg": item["pct_chg"],
+            "speed": item["speed"],
+            "amplitude_pct": item["amplitude_pct"],
+            "turnover_rate": item["turnover_rate"],
+            "float_mcap": item["float_mcap"],
+            "main_net_inflow_yi": item["main_net_inflow_yi"],
+            "boards_in_window": boards_override if boards_override is not None else 0,
+            "window_days": window_days,
+            "board_dates": board_tags or [],
+            "is_consecutive": consec >= 2,
+            "consecutive_days": consec,
+            "pct_3d": pct_3d,
+            "pct_5d": pct_5d,
+            "pct_10d": pct_10d,
+            "pct_20d": pct_20d,
+            "sparkline": spark,
+            "industry": ind_map.get(sym) or "--",
+            "reason_placeholder": ths_reason,
+            "same_concept_lu": "--",
+            "same_concept_up": "--",
+            "anomaly_level": anom_level,
+            "anomaly_label": anom_label,
+        }
+
+    # Path A: Full-market THS daily limit-up / touched pool exact count (covers all 5,500 A-shares!)
+    if pool_has_data and mode in ("limit_up", "touched"):
+        target_map = touched_dates if mode == "touched" else lu_dates
+        matched_rows: list[tuple[str, int, int, list[str], dict]] = []
+        for sym, dset in target_map.items():
+            cnt = len(dset)
+            if match_op == "eq":
+                if cnt != min_boards:
+                    continue
+            else:
+                if cnt < min_boards:
+                    continue
+            item = snap_map.get(sym)
+            if item is None:
+                continue  # skip suspended / delisted stocks absent from active market snapshot
+            name = item["name"] or pool_name.get(sym) or sym
+            if _is_excluded(sym, name):
+                continue
+
+            # Trailing consecutive closed limit-up days
+            consec = 0
+            sym_lu = lu_dates.get(sym, set())
+            for d8 in reversed(trading_dates):
+                if d8 in sym_lu:
+                    consec += 1
+                else:
+                    break
+            tags = [f"{d8[4:6]}-{d8[6:8]}({'封' if d8 in sym_lu else '炸'})" for d8 in sorted(dset)]
+            matched_rows.append((sym, cnt, consec, tags, item))
+
+        matched_rows.sort(key=lambda r: (-r[1], -r[2], -r[4]["pct_10d"], -r[4]["pct_5d"]))
+
+        # Pull local SQLite bars in 0ms for all matched stocks; warm missing top-15 K-lines asynchronously
+        kline_map: dict[str, object] = {}
+        need_fetch: list[str] = []
+        for idx_r, (sym, _, _, _, _) in enumerate(matched_rows):
+            try:
+                hdf = _tencent_provider.history_store.get_final_bars(sym, limit=30)
+                if hdf is not None and len(hdf) >= 10:
+                    kline_map[sym] = hdf
+                elif idx_r < 15:
+                    need_fetch.append(sym)
+            except Exception:
+                if idx_r < 15:
+                    need_fetch.append(sym)
+
+        if need_fetch and not os.getenv("PYTEST_CURRENT_TEST"):
+            def _bg_warm_mb(syms: list[str]) -> None:
+                for s in syms:
+                    try:
+                        _tencent_provider.get_kline(s, days=35)
+                    except Exception:
+                        continue
+
+            threading.Thread(target=_bg_warm_mb, args=(need_fetch,), name="mzxstock-mb-warm", daemon=True).start()
+
+        for sym, cnt, consec, tags, item in matched_rows:
+            hits.append(
+                _build_hit_from_kdf(
+                    sym,
+                    item,
+                    kline_map.get(sym),
+                    boards_override=cnt,
+                    consec_override=consec,
+                    board_tags=tags,
+                )
             )
-            if mb is None:
+    else:
+        # Path B: `pct_996` mode (or fallback if THS pools unavailable) — widened multi-horizon candidate pool
+        cand_map: dict[str, dict] = {}
+        # Seed with all stocks that touched limit-up at least once in window
+        for sym in touched_dates.keys():
+            if sym in snap_map and not _is_excluded(sym, snap_map[sym]["name"]):
+                cand_map[sym] = snap_map[sym]
+        for group in (
+            sorted(snapshot, key=lambda x: x["pct_10d"], reverse=True)[:80],
+            sorted(snapshot, key=lambda x: x["pct_5d"], reverse=True)[:80],
+            sorted(snapshot, key=lambda x: x["pct_chg"], reverse=True)[:40],
+        ):
+            for it in group:
+                if _is_excluded(it["symbol"], it["name"]):
+                    continue
+                if it["symbol"] not in cand_map and len(cand_map) < 160:
+                    cand_map[it["symbol"]] = it
+
+        def _check_one(item: dict) -> Optional[dict]:
+            sym = item["symbol"]
+            try:
+                kdf = _tencent_provider.get_kline(sym, days=max(45, window_days + 25))
+                mb = detect_recent_multi_board(
+                    kdf,
+                    symbol=sym,
+                    name=item["name"],
+                    window_days=window_days,
+                    min_boards=min_boards,
+                    mode=mode,
+                    match_op=match_op,
+                )
+                if mb is None:
+                    return None
+                return _build_hit_from_kdf(
+                    sym,
+                    item,
+                    kdf,
+                    boards_override=mb["boards_in_window"],
+                    consec_override=mb["consecutive_days"],
+                )
+            except Exception:
                 return None
-            _, bcode = get_board_and_benchmark(sym, item["name"])
-            anom = evaluate_stock_anomaly(kdf, benchmarks.get(bcode), symbol=sym, name=item["name"])
-            t_info = ths_meta.get(sym) or {}
-            ths_reason = (
-                t_info.get("analyse_title")
-                or ("+".join(t_info.get("concept_tags") or []) if t_info.get("concept_tags") else "")
-                or "待接入归因"
-            )
-            return {
-                "symbol": sym,
-                "name": item["name"],
-                "close": item["close"],
-                "pct_chg": item["pct_chg"],
-                "speed": item["speed"],
-                "amplitude_pct": item["amplitude_pct"],
-                "turnover_rate": item["turnover_rate"],
-                "float_mcap": item["float_mcap"],
-                "main_net_inflow_yi": item["main_net_inflow_yi"],
-                "boards_in_window": mb["boards_in_window"],
-                "window_days": window_days,
-                "is_consecutive": mb["is_consecutive"],
-                "consecutive_days": mb["consecutive_days"],
-                "pct_3d": mb["pct_3d"],
-                "pct_5d": mb["pct_5d"],
-                "pct_10d": mb["pct_10d"],
-                "pct_20d": mb["pct_20d"],
-                "sparkline": mb["sparkline"],
-                "industry": "--",
-                "reason_placeholder": ths_reason,
-                "same_concept_lu": "--",
-                "same_concept_up": "--",
-                "anomaly_level": anom.highest_level,
-                "anomaly_label": anom.highest_label,
-            }
-        except Exception:
-            return None
 
-    with ThreadPoolExecutor(max_workers=3) as ex:
-        futs = [ex.submit(_check_one, c) for c in candidates]
-        for fut in as_completed(futs):
-            res = fut.result()
-            if res is not None:
-                hits.append(res)
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            futs = [ex.submit(_check_one, c) for c in cand_map.values()]
+            for fut in as_completed(futs):
+                res = fut.result()
+                if res is not None:
+                    hits.append(res)
 
-    hits.sort(key=lambda x: (-x["boards_in_window"], -x["consecutive_days"], -x["pct_5d"]))
+    hits.sort(key=lambda x: (-x["boards_in_window"], -x["consecutive_days"], -x["pct_10d"], -x["pct_5d"]))
     return {
         "updated_at": time.strftime("%H:%M:%S"),
+        "date_range": f"{trading_dates[0]}~{trading_dates[-1]}" if trading_dates else "",
         "window_days": window_days,
         "min_boards": min_boards,
+        "match_op": match_op,
         "mode": mode,
+        "exclude_st_bj": exclude_st_bj,
+        "source_engine": "同花顺全市场涨停/炸板池" if (pool_has_data and mode in ("limit_up", "touched")) else "全市场K线宽池扫描",
         "total": len(hits),
         "items": hits,
     }

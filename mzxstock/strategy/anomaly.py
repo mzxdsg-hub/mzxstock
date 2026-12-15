@@ -356,20 +356,27 @@ def detect_recent_multi_board(
     name: str = "",
     window_days: int = 5,
     min_boards: int = 3,
-    mode: Literal["limit_up", "pct_996"] = "limit_up",
+    mode: Literal["limit_up", "touched", "pct_996"] = "limit_up",
+    match_op: Literal["gte", "eq"] = "gte",
 ) -> Optional[dict]:
-    """Check if a stock had >= `min_boards` limit-up (or >9.96%) closes in last `window_days` bars."""
+    """Check if a stock had >= (or ==) `min_boards` limit-up / touched / >9.96% bars in last `window_days`."""
     if df is None or df.empty or len(df) < window_days:
         return None
     enr = enrich_kline_df(df, symbol=symbol, name=name)
     tail = enr.tail(window_days)
     if mode == "pct_996":
         hits = (tail["pct_chg"] >= 9.96).sum()
+    elif mode == "touched":
+        hits = tail["touched_limit_up"].sum()
     else:
         hits = tail["is_limit_up"].sum()
     hits_int = int(hits)
-    if hits_int < min_boards:
-        return None
+    if match_op == "eq":
+        if hits_int != min_boards:
+            return None
+    else:
+        if hits_int < min_boards:
+            return None
 
     closes = enr["close"].astype(float)
     last = len(enr) - 1

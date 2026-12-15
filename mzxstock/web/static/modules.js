@@ -444,22 +444,34 @@
     if (mState.multiBoardData && !force) return;
     const days = Number($("mb-days").value) || 5;
     const minB = Number($("mb-min").value) || 3;
+    const op = $("mb-op")?.value || "gte";
     const mode = $("mb-mode").value || "limit_up";
-    $("mb-tbody").innerHTML = `<tr><td colspan="19" class="empty-cell">正在扫描近 ${days} 日内 ≥${minB} 板强势股...</td></tr>`;
+    const exStBj = $("mb-ex-st-bj") ? $("mb-ex-st-bj").checked : true;
+    const opLbl = op === "eq" ? "=" : "≥";
+    $("mb-tbody").innerHTML = `<tr><td colspan="19" class="empty-cell">正在全市场扫描近 ${days} 日内 ${opLbl}${minB} 板股票（含同花顺每日涨停/炸板池聚合）...</td></tr>`;
     try {
-      const res = await fetch(`/api/multi-board?window_days=${days}&min_boards=${minB}&mode=${mode}`);
+      const url = `/api/multi-board?window_days=${days}&min_boards=${minB}&mode=${encodeURIComponent(mode)}&match_op=${encodeURIComponent(op)}&exclude_st_bj=${exStBj ? "true" : "false"}`;
+      const res = await fetch(url);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
       mState.multiBoardData = data;
-      $("mb-meta").textContent = `命中 ${data.total} 只 · 更新 ${data.updated_at}`;
+      const rangeTxt = data.date_range ? ` · ${data.date_range}` : "";
+      const engTxt = data.source_engine ? ` · ${data.source_engine}` : "";
+      $("mb-meta").textContent = `命中 ${data.total} 只${rangeTxt}${engTxt} · 更新 ${data.updated_at}`;
       const tbody = $("mb-tbody");
       if (!data.items?.length) {
-        tbody.innerHTML = `<tr><td colspan="19" class="empty-cell">近 ${days} 日内暂无 ≥${minB} 板股票</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="19" class="empty-cell">近 ${days} 日内暂无 ${opLbl}${minB} 板股票</td></tr>`;
         return;
       }
       tbody.innerHTML = data.items
         .map(
-          (x) => `
+          (x) => {
+            const datesTip = (x.board_dates && x.board_dates.length) ? `触板明细：${x.board_dates.join("、")}` : "";
+            const sparkCell = (x.sparkline && x.sparkline.length >= 2)
+              ? sparkSVG(x.sparkline)
+              : `<span class="muted hover-cell" data-hover-sym="${escHtml(x.symbol)}" data-hover-name="${escHtml(x.name)}" data-hover-kind="kline5">悬停看K线</span>`;
+            const pct3Cell = x.pct_3d ? fmtPct(x.pct_3d) : '<span class="muted">--</span>';
+            return `
         <tr data-open-sym="${escHtml(x.symbol)}" data-open-name="${escHtml(x.name)}">
           <td>
             <div class="stock-cell">
@@ -467,13 +479,13 @@
               <span class="stock-code">${escHtml(x.symbol)}</span>
             </div>
           </td>
-          <td>${sparkSVG(x.sparkline)}</td>
-          <td><span class="badge badge-strong">${x.window_days}天${x.boards_in_window}板</span></td>
+          <td>${sparkCell}</td>
+          <td title="${escHtml(datesTip)}"><span class="badge badge-strong">${x.window_days}天${x.boards_in_window}板</span>${x.board_dates && x.board_dates.length ? `<div class="muted" style="font-size:10px;margin-top:2px;">${escHtml(x.board_dates.slice(-3).join(" "))}</div>` : ""}</td>
           <td class="hover-cell" data-hover-sym="${escHtml(x.symbol)}" data-hover-name="${escHtml(x.name)}" data-hover-kind="intraday">${fmtPct(x.pct_chg)}</td>
           <td>${fmtPct(x.speed)}</td>
           <td>${x.amplitude_pct.toFixed(2)}%</td>
           <td class="hover-cell" data-hover-sym="${escHtml(x.symbol)}" data-hover-name="${escHtml(x.name)}" data-hover-kind="turnover5">${x.turnover_rate.toFixed(2)}%</td>
-          <td class="hover-cell" data-hover-sym="${escHtml(x.symbol)}" data-hover-name="${escHtml(x.name)}" data-hover-kind="kline5">${fmtPct(x.pct_3d)}</td>
+          <td class="hover-cell" data-hover-sym="${escHtml(x.symbol)}" data-hover-name="${escHtml(x.name)}" data-hover-kind="kline5">${pct3Cell}</td>
           <td class="hover-cell" data-hover-sym="${escHtml(x.symbol)}" data-hover-name="${escHtml(x.name)}" data-hover-kind="kline5">${fmtPct(x.pct_5d)}</td>
           <td class="hover-cell" data-hover-sym="${escHtml(x.symbol)}" data-hover-name="${escHtml(x.name)}" data-hover-kind="kline5">${fmtPct(x.pct_10d)}</td>
           <td class="hover-cell" data-hover-sym="${escHtml(x.symbol)}" data-hover-name="${escHtml(x.name)}" data-hover-kind="kline5">${fmtPct(x.pct_20d)}</td>
@@ -486,7 +498,8 @@
           <td>${x.close.toFixed(2)}</td>
           <td>${fmtYi(x.main_net_inflow_yi)}</td>
         </tr>
-      `
+      `;
+          }
         )
         .join("");
       bindStockClick(tbody);
@@ -686,6 +699,9 @@
 
     // Multi-board controls
     $("btn-refresh-mb")?.addEventListener("click", () => loadMultiBoard(true));
+    $("mb-op")?.addEventListener("change", () => loadMultiBoard(true));
+    $("mb-mode")?.addEventListener("change", () => loadMultiBoard(true));
+    $("mb-ex-st-bj")?.addEventListener("change", () => loadMultiBoard(true));
 
     // Alerts form & auto-poll
     $("alert-rule-form")?.addEventListener("submit", (e) => {

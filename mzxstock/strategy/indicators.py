@@ -85,6 +85,13 @@ def enrich_kline_df(
     # Strictly sealed at exact daily high (close == high, excluding bombed boards / 炸板回落)
     out["is_limit_up"] = reached_limit & ((out["high"] - out["close"]).abs() <= 1e-4)
 
+    # Touched limit-up intraday (盘中曾封板，含炸板破板)
+    out["touched_limit_up"] = (
+        out["is_limit_up"]
+        | (out["high"] >= exact_limit_px - 1e-6)
+        | (out["intraday_high_pct"] >= limit_thresh)
+    )
+
     # Pure one-word board (一字板: open == high == low == close)
     out["is_one_word"] = out["is_limit_up"] & (
         (out["high"] - out["low"]).abs() <= out["close"] * 0.002
