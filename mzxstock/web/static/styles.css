@@ -1525,8 +1525,49 @@ tr.rank-changed {
 
 .chart-panel.sticky-detail {
   position: sticky;
-  top: 68px;
+  top: 64px;
   align-self: start;
+  max-height: calc(100vh - 72px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  gap: 8px;
+  padding: 12px 14px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+
+.chart-panel.sticky-detail::-webkit-scrollbar {
+  width: 6px;
+}
+
+.chart-panel.sticky-detail::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 999px;
+}
+
+.chart-panel.sticky-detail .profile-strip {
+  padding: 6px 9px;
+  gap: 4px;
+}
+
+.chart-panel.sticky-detail .anomaly-strip {
+  padding: 6px 8px;
+  gap: 6px;
+}
+
+.chart-panel.sticky-detail .anom-tier-card {
+  padding: 5px 8px;
+  gap: 2px;
+}
+
+.chart-panel.sticky-detail .hud-bar {
+  padding: 4px 10px;
+  min-height: 26px;
+}
+
+.chart-panel.sticky-detail .kline-wrap,
+.chart-panel.sticky-detail .intraday-wrap {
+  height: 360px;
 }
 
 /* THS Hot Reason & Attribution Styling */
@@ -1608,6 +1649,8 @@ tr.rank-changed {
   }
   .chart-panel.sticky-detail {
     position: static;
+    max-height: none;
+    overflow-y: visible;
   }
   .top-params-grid {
     grid-template-columns: 1fr;
