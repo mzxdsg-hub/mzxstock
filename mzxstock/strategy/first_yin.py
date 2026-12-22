@@ -64,6 +64,7 @@ class StockAnalysisResult(BaseModel):
     status: StatusType = "WATCH"
     status_label: str = "观察"
     signal: Optional[PatternSignal] = None
+    all_b_points: list[dict] = Field(default_factory=list)
     filter_reason: Optional[str] = None
     summary: str = ""
 
@@ -496,6 +497,16 @@ def analyze_stock(
     elif status == "EXPIRED_BUY" and signal and signal.days_since_buy is not None:
         status_label = f"历史B点({signal.days_since_buy}天前)"
 
+    all_b_points = collect_b_points_from_enriched(
+        enriched,
+        params=params,
+        symbol=symbol,
+        name=name,
+        sector=sector,
+        hot_rank=hot_rank,
+        primary_signal=signal,
+    )
+
     result = StockAnalysisResult(
         symbol=symbol,
         name=name,
@@ -507,10 +518,112 @@ def analyze_stock(
         status=status,
         status_label=status_label,
         signal=signal,
+        all_b_points=all_b_points,
         filter_reason=filter_reason,
         summary=summary,
     )
     return result, enriched
+
+
+def _format_b_point_record(
+    enriched: pd.DataFrame,
+    sig: PatternSignal,
+    *,
+    symbol: str,
+    name: str,
+    sector: str = "",
+) -> dict:
+    """Serialize a PatternSignal B-point together with post-buy T+1/T+3/T+5 realized outcomes."""
+    n = len(enriched)
+    b_idx = int(sig.buy_idx) if sig.buy_idx is not None else -1
+    buy_close = float(sig.buy_close or 0.0)
+    ret_t1: Optional[float] = None
+    ret_t3: Optional[float] = None
+    ret_t5: Optional[float] = None
+    max_gain_t5: Optional[float] = None
+
+    if 0 <= b_idx < n and buy_close > 0:
+        if b_idx + 1 < n:
+            ret_t1 = round((float(enriched["close"].iloc[b_idx + 1]) - buy_close) / buy_close * 100.0, 2)
+        if b_idx + 3 < n:
+            ret_t3 = round((float(enriched["close"].iloc[b_idx + 3]) - buy_close) / buy_close * 100.0, 2)
+        if b_idx + 5 < n:
+            ret_t5 = round((float(enriched["close"].iloc[b_idx + 5]) - buy_close) / buy_close * 100.0, 2)
+        hi_end = min(n, b_idx + 6)
+        if b_idx + 1 < hi_end:
+            max_hi = float(enriched["high"].iloc[b_idx + 1 : hi_end].max())
+            max_gain_t5 = round((max_hi - buy_close) / buy_close * 100.0, 2)
+
+    days_since = (n - 1 - b_idx) if 0 <= b_idx < n else sig.days_since_buy
+    return {
+        "symbol": symbol,
+        "name": name,
+        "sector": sector,
+        "origin_idx": sig.origin_idx,
+        "origin_date": str(sig.origin_date)[:10],
+        "origin_vol_ratio": sig.origin_vol_ratio,
+        "launch_start_idx": sig.launch_start_idx,
+        "launch_start_date": str(sig.launch_start_date or "")[:10],
+        "launch_end_idx": sig.launch_end_idx,
+        "launch_end_date": str(sig.launch_end_date or "")[:10],
+        "consecutive_limit_ups": sig.consecutive_limit_ups,
+        "buy_idx": b_idx if b_idx >= 0 else None,
+        "buy_date": str(sig.buy_date or "")[:10],
+        "buy_day_num": sig.buy_day_num or 0,
+        "days_since_buy": days_since,
+        "buy_close": round(buy_close, 2),
+        "buy_pct_chg": round(float(sig.buy_pct_chg or 0.0), 2),
+        "buy_amplitude_pct": round(float(sig.buy_amplitude_pct or 0.0), 2),
+        "buy_low_pct": round(float(sig.buy_low_pct or 0.0), 2),
+        "is_ditian_like": bool(sig.is_ditian_like),
+        "score": sig.score,
+        "risk_level": sig.risk_level,
+        "ret_t1": ret_t1,
+        "ret_t3": ret_t3,
+        "ret_t5": ret_t5,
+        "max_gain_t5": max_gain_t5,
+        "reasons": list(sig.reasons or []),
+    }
+
+
+def collect_b_points_from_enriched(
+    enriched: pd.DataFrame,
+    params: StrategyParams,
+    *,
+    symbol: str = "",
+    name: str = "",
+    sector: str = "",
+    hot_rank: Optional[int] = None,
+    primary_signal: Optional[PatternSignal] = None,
+) -> list[dict]:
+    """Walk all waves across `enriched` K-line in O(N) to preserve every historical & active B-point."""
+    n = len(enriched)
+    if n < 6:
+        return []
+
+    by_date: dict[str, dict] = {}
+    cursor = 0
+    end_idx = n - 1
+    for _ in range(32):
+        if cursor > end_idx:
+            break
+        st, sig, _, nxt = _evaluate_single_wave(
+            enriched, cursor, end_idx, params, hot_rank=hot_rank
+        )
+        if st in ("BUY_SIGNAL", "EXPIRED_BUY") and sig is not None and sig.buy_idx is not None and sig.buy_date:
+            rec = _format_b_point_record(
+                enriched, sig, symbol=symbol, name=name, sector=sector
+            )
+            by_date[rec["buy_date"]] = rec
+        cursor = (cursor + 1) if nxt <= cursor else nxt
+
+    if primary_signal is not None and primary_signal.buy_idx is not None and primary_signal.buy_date:
+        rec = _format_b_point_record(
+            enriched, primary_signal, symbol=symbol, name=name, sector=sector
+        )
+        by_date[rec["buy_date"]] = rec
+
+    return sorted(by_date.values(), key=lambda x: x["buy_date"])
 
 
 def scan_historical_signals(

@@ -20,13 +20,19 @@ const DEFAULT_PARAMS = {
   exclude_pure_one_word_boards: true,
 };
 
+const KLINE_MAX_VISIBLE = 65;
+
 const state = {
   source: "live",
   statusFilter: "ALL",
   scanItems: [],
+  bPointArchive: [],
+  bPointArchiveSummary: null,
   selectedSymbol: null,
   detailPayload: null,
   hoverIdx: -1,
+  clickedBarDate: null,
+  histIntraday: null,
   lastBacktest: null,
 };
 
@@ -154,6 +160,60 @@ function fmtPct(v) {
   return `<span class="${cls}">${sign}${Number(v).toFixed(2)}%</span>`;
 }
 
+const SCAN_THEAD_DEFAULT = `
+  <tr>
+    <th>人气</th>
+    <th>标的</th>
+    <th>状态</th>
+    <th>连板</th>
+    <th>B点日</th>
+    <th>评分</th>
+    <th>仓位</th>
+    <th>最新涨跌</th>
+  </tr>
+`;
+
+const SCAN_THEAD_ARCHIVE = `
+  <tr>
+    <th>B点日期</th>
+    <th>标的</th>
+    <th>连板 / B点日</th>
+    <th>B点收盘 / 涨跌</th>
+    <th>B点振幅</th>
+    <th>评分</th>
+    <th>T+1 / T+3</th>
+    <th>5日最高冲高</th>
+  </tr>
+`;
+
+function updateArchivePillCount(count) {
+  const pill = $("pill-b-archive");
+  if (!pill) return;
+  pill.textContent = count > 0 ? `历史B点库(${count})` : "历史B点库";
+}
+
+async function loadBPointArchive() {
+  const tbody = $("scan-tbody");
+  if (state.statusFilter === "B_ARCHIVE" && tbody) {
+    tbody.innerHTML = `<tr><td colspan="8" class="empty-cell">正在读取永久留存的历史B点库...</td></tr>`;
+  }
+  try {
+    const res = await fetch(`/api/b-points/history?source=${encodeURIComponent(state.source)}&limit=200`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    state.bPointArchive = data.items || [];
+    state.bPointArchiveSummary = data.summary || null;
+    updateArchivePillCount(data.summary?.total ?? state.bPointArchive.length);
+    if (state.statusFilter === "B_ARCHIVE") {
+      renderScanTable();
+    }
+  } catch (err) {
+    if (state.statusFilter === "B_ARCHIVE" && tbody) {
+      tbody.innerHTML = `<tr><td colspan="8" class="empty-cell">读取历史B点库失败：${escHtml(err.message)}</td></tr>`;
+    }
+  }
+}
+
 async function runScan() {
   $("scan-tbody").innerHTML = `<tr><td colspan="8" class="empty-cell">正在扫描人气标的...</td></tr>`;
   try {
@@ -176,8 +236,15 @@ async function runScan() {
     if ($("scan-source-tag") && data.hot_source) {
       $("scan-source-tag").textContent = data.hot_source;
     }
+    if (typeof data.b_point_archive_count === "number") {
+      updateArchivePillCount(data.b_point_archive_count);
+    }
 
-    renderScanTable();
+    if (state.statusFilter === "B_ARCHIVE") {
+      await loadBPointArchive();
+    } else {
+      renderScanTable();
+    }
 
     // Auto-select previously selected or first item
     const target =
@@ -192,11 +259,67 @@ async function runScan() {
 }
 
 function renderScanTable() {
+  const thead = $("scan-thead");
   const tbody = $("scan-tbody");
+  if (!tbody) return;
+
+  if (state.statusFilter === "B_ARCHIVE") {
+    if (thead) thead.innerHTML = SCAN_THEAD_ARCHIVE;
+    const list = state.bPointArchive || [];
+    if (!list.length) {
+      tbody.innerHTML = `<tr><td colspan="8" class="empty-cell">历史B点库暂无记录（每次扫描与查看个股时会自动永久沉淀所有历史B点）</td></tr>`;
+      return;
+    }
+    tbody.innerHTML = list
+      .map((bp) => {
+        const selected =
+          bp.symbol === state.selectedSymbol && state.clickedBarDate === bp.buy_date ? "selected" : "";
+        const t13 = `${bp.ret_t1 !== null && bp.ret_t1 !== undefined ? fmtPct(bp.ret_t1) : '<span class="muted">--</span>'} / ${bp.ret_t3 !== null && bp.ret_t3 !== undefined ? fmtPct(bp.ret_t3) : '<span class="muted">--</span>'}`;
+        const max5 =
+          bp.max_gain_t5 !== null && bp.max_gain_t5 !== undefined
+            ? fmtPct(bp.max_gain_t5)
+            : '<span class="muted">待走完</span>';
+        return `
+          <tr class="${selected}" data-arch-sym="${escHtml(bp.symbol)}" data-arch-name="${escHtml(bp.name)}" data-arch-sector="${escHtml(bp.sector || "")}" data-arch-bdate="${escHtml(bp.buy_date)}">
+            <td class="mono text-amber">${escHtml(bp.buy_date)}</td>
+            <td>
+              <div class="stock-cell">
+                <span class="stock-name">${escHtml(bp.name)}${bp.is_ditian_like ? '<span class="kw-hit-tag">准地天</span>' : ""}</span>
+                <span class="stock-code">${escHtml(bp.symbol)} · 起点 ${escHtml(bp.origin_date || "--")}</span>
+              </div>
+            </td>
+            <td>${bp.consecutive_limit_ups || "-"}板 · <span class="text-amber">第${bp.buy_day_num || "-"}日</span></td>
+            <td class="mono">${Number(bp.buy_close || 0).toFixed(2)} (${fmtPct(bp.buy_pct_chg)})</td>
+            <td class="mono">${Number(bp.buy_amplitude_pct || 0).toFixed(2)}%</td>
+            <td class="mono">${Number(bp.score || 0).toFixed(1)}</td>
+            <td class="mono">${t13}</td>
+            <td class="mono">${max5}</td>
+          </tr>
+        `;
+      })
+      .join("");
+
+    tbody.querySelectorAll("tr[data-arch-sym]").forEach((tr) => {
+      tr.addEventListener("click", async () => {
+        const { archSym, archName, archSector, archBdate } = tr.dataset;
+        await loadStockDetail(archSym, archName, archSector, null);
+        if (archBdate) {
+          loadHistoricalIntraday(archSym, archBdate);
+        }
+      });
+    });
+    return;
+  }
+
+  if (thead) thead.innerHTML = SCAN_THEAD_DEFAULT;
+
   const filtered = state.scanItems.filter((item) => {
     if (state.statusFilter === "ALL") return true;
     if (state.statusFilter === "CANDIDATE_ALL") {
       return item.status === "STRONG_CANDIDATE" || item.status === "CANDIDATE";
+    }
+    if (state.statusFilter === "EXPIRED_BUY") {
+      return item.status === "EXPIRED_BUY" || (item.all_b_points && item.all_b_points.length > 0 && item.status !== "BUY_SIGNAL");
     }
     return item.status === state.statusFilter;
   });
@@ -210,6 +333,13 @@ function renderScanTable() {
   tbody.innerHTML = filtered
     .map((item) => {
       const sig = item.signal;
+      const bpCount = item.all_b_points?.length || 0;
+      const bpCountTag =
+        bpCount >= 2
+          ? `<span class="b-count-tag" title="该股历史K线中累计留存 ${bpCount} 次B点">累计${bpCount}次B点</span>`
+          : bpCount === 1 && item.status !== "BUY_SIGNAL" && item.status !== "EXPIRED_BUY"
+          ? `<span class="b-count-tag" title="该股此前曾出现过历史B点 (${escHtml(item.all_b_points[0].buy_date)})">曾出B点</span>`
+          : "";
       const consec = sig && sig.consecutive_limit_ups ? `${sig.consecutive_limit_ups}板` : "-";
       const bday = sig && sig.buy_day_num ? `第${sig.buy_day_num}日` : "-";
       const score = sig && sig.score ? sig.score.toFixed(1) : "-";
@@ -226,7 +356,7 @@ function renderScanTable() {
           <td class="muted">#${escHtml(item.hot_rank || "-")}</td>
           <td>
             <div class="stock-cell">
-              <span class="stock-name">${escHtml(item.name)}${hitTag}</span>
+              <span class="stock-name">${escHtml(item.name)}${hitTag}${bpCountTag}</span>
               <span class="stock-code">${escHtml(item.symbol)} · ${escHtml(item.sector || "A股")}</span>
               ${reasonLine}
             </div>
@@ -372,6 +502,72 @@ function getClientCacheSlot() {
   return `${ymd}_${slot}`;
 }
 
+function renderStockBPointHistory(payload) {
+  const box = $("stock-bpoint-history");
+  if (!box) return;
+  const list = payload?.b_point_history || payload?.analysis?.all_b_points || [];
+  if (!list.length) {
+    box.classList.add("hidden");
+    box.innerHTML = "";
+    return;
+  }
+
+  const primaryDate = payload?.analysis?.signal?.buy_date || "";
+  const rowsHtml = list
+    .map((bp, idx) => {
+      const isPrimary = bp.buy_date === primaryDate;
+      const waveLabel = isPrimary ? "当前/最新B点" : `历史B点#${list.length - idx}`;
+      const t1 = bp.ret_t1 !== null && bp.ret_t1 !== undefined ? fmtPct(bp.ret_t1) : '<span class="muted">--</span>';
+      const t3 = bp.ret_t3 !== null && bp.ret_t3 !== undefined ? fmtPct(bp.ret_t3) : '<span class="muted">--</span>';
+      const max5 =
+        bp.max_gain_t5 !== null && bp.max_gain_t5 !== undefined
+          ? fmtPct(bp.max_gain_t5)
+          : '<span class="muted">待走完</span>';
+      return `
+        <tr>
+          <td class="mono"><strong class="${isPrimary ? "text-amber" : ""}">${escHtml(bp.buy_date)}</strong> <span class="muted">(${waveLabel})</span></td>
+          <td>起点 ${escHtml(bp.origin_date || "--")} → ${bp.consecutive_limit_ups || "-"}连板 · <strong>第${bp.buy_day_num || "-"}日</strong></td>
+          <td class="mono">${Number(bp.buy_close || 0).toFixed(2)} (${fmtPct(bp.buy_pct_chg)} / 振${Number(bp.buy_amplitude_pct || 0).toFixed(1)}%)</td>
+          <td class="mono">${Number(bp.score || 0).toFixed(1)}</td>
+          <td class="mono">T+1 ${t1} · T+3 ${t3} · 5日高 ${max5}</td>
+          <td><button type="button" class="bp-jump-btn" data-bp-date="${escHtml(bp.buy_date)}">定位分时</button></td>
+        </tr>
+      `;
+    })
+    .join("");
+
+  box.innerHTML = `
+    <div class="bpoint-history-title">
+      <span>该股历史 B 点全记录（共永久留存 <strong>${list.length}</strong> 次）</span>
+      <span class="muted">点击「定位分时」可自动定位该日K线并加载当日真实分时</span>
+    </div>
+    <div class="table-wrap compact-table">
+      <table class="data-table bp-hist-table">
+        <thead>
+          <tr>
+            <th>B点日期</th>
+            <th>波段结构</th>
+            <th>B点收盘 / 涨跌 / 振幅</th>
+            <th>评分</th>
+            <th>B点后实盘表现</th>
+            <th>操作</th>
+          </tr>
+        </thead>
+        <tbody>${rowsHtml}</tbody>
+      </table>
+    </div>
+  `;
+  box.classList.remove("hidden");
+
+  const sym = payload?.analysis?.symbol;
+  box.querySelectorAll("button[data-bp-date]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const dt = btn.dataset.bpDate;
+      if (sym && dt) loadHistoricalIntraday(sym, dt);
+    });
+  });
+}
+
 function renderStockDetailPayload(payload, fromClientCache = false) {
   state.detailPayload = payload;
   state.hoverIdx = -1;
@@ -380,10 +576,17 @@ function renderStockDetailPayload(payload, fromClientCache = false) {
   if (payload.notice) showNotice(payload.notice);
 
   const a = payload.analysis;
+  const bpTotal = (payload.b_point_history || a.all_b_points || []).length;
+  const bpBadge =
+    bpTotal >= 2
+      ? ` <span class="b-count-tag">累计${bpTotal}次B点</span>`
+      : bpTotal === 1 && a.status !== "BUY_SIGNAL" && a.status !== "EXPIRED_BUY"
+      ? ` <span class="b-count-tag">留存1次历史B点</span>`
+      : "";
   $("detail-title").textContent = `${a.name} (${a.symbol})`;
   const cacheTag = fromClientCache ? ' <span class="badge badge-watch" title="命中浏览器端上缓存，0ms秒开">端上秒开</span>' : "";
   $("detail-meta").innerHTML =
-    `${escHtml(a.sector || "A股")} · 最新 ${a.latest_close.toFixed(2)} (${fmtPct(a.latest_pct_chg)}) · ${badgeForStatus(a.status, a.status_label)}${cacheTag}`;
+    `${escHtml(a.sector || "A股")} · 最新 ${a.latest_close.toFixed(2)} (${fmtPct(a.latest_pct_chg)}) · ${badgeForStatus(a.status, a.status_label)}${bpBadge}${cacheTag}`;
 
   renderProfileStrip(payload.profile, a.name);
   renderSingleAnomalyStrip(payload.anomaly);
@@ -397,6 +600,7 @@ function renderStockDetailPayload(payload, fromClientCache = false) {
     ? a.signal.reasons
     : [a.summary || "暂未触发龙头首阴形态"];
   $("signal-reasons").innerHTML = reasons.map((r) => `<li>${escHtml(r)}</li>`).join("");
+  renderStockBPointHistory(payload);
 
   renderKlineChart();
   renderIntradayChart();
@@ -491,16 +695,43 @@ function drawArrow(ctx, fromX, fromY, toX, toY, color, label, labelAbove = true)
   ctx.restore();
 }
 
+function getVisibleKlineWindow(allBars) {
+  if (!allBars || allBars.length <= KLINE_MAX_VISIBLE) {
+    return { offset: 0, bars: allBars || [] };
+  }
+  let offset = allBars.length - KLINE_MAX_VISIBLE;
+  if (state.clickedBarDate) {
+    const targetIdx = allBars.findIndex((b) => b.date === state.clickedBarDate);
+    if (targetIdx >= 0 && targetIdx < offset) {
+      offset = Math.max(0, Math.min(allBars.length - KLINE_MAX_VISIBLE, targetIdx - 12));
+    }
+  }
+  return { offset, bars: allBars.slice(offset, offset + KLINE_MAX_VISIBLE) };
+}
+
 function renderKlineChart() {
   const canvas = $("kline-canvas");
   if (!state.detailPayload || !state.detailPayload.bars?.length) return;
 
   const { ctx, w, h } = setupCanvas(canvas);
   const allBars = state.detailPayload.bars;
-  const maxVisible = 42;
-  const offset = Math.max(0, allBars.length - maxVisible);
-  const bars = allBars.slice(offset);
+  const { offset, bars } = getVisibleKlineWindow(allBars);
   const sig = state.detailPayload.analysis?.signal;
+  const allBPoints =
+    state.detailPayload.b_point_history || state.detailPayload.analysis?.all_b_points || [];
+  const primaryBuyDate = sig?.buy_date || "";
+
+  // Map date -> visible index for accurate historical multi-wave rendering
+  const visibleDateMap = new Map();
+  bars.forEach((b, i) => visibleDateMap.set(String(b.date).slice(0, 10), i));
+  const resolveVisIdx = (rawIdx, dateStr) => {
+    if (rawIdx !== null && rawIdx !== undefined) {
+      const vi = rawIdx - offset;
+      if (vi >= 0 && vi < bars.length) return vi;
+    }
+    const ds = String(dateStr || "").slice(0, 10);
+    return visibleDateMap.has(ds) ? visibleDateMap.get(ds) : -1;
+  };
 
   ctx.clearRect(0, 0, w, h);
 
@@ -526,10 +757,11 @@ function renderKlineChart() {
   maxP += pMargin;
   maxV = maxV * 1.15 || 1;
 
+  const slotW = plotW / Math.max(1, bars.length);
   const xAt = (i) => padL + ((i + 0.5) / bars.length) * plotW;
   const yPrice = (p) => padT + ((maxP - p) / (maxP - minP)) * priceH;
   const yVol = (v) => volTop + volH - (v / maxV) * volH;
-  const candleW = Math.max(3, Math.min(13, (plotW / bars.length) * 0.65));
+  const candleW = Math.max(3, Math.min(13, slotW * 0.65));
 
   // Horizontal grid lines & price labels
   ctx.strokeStyle = "rgba(148, 163, 184, 0.1)";
@@ -553,49 +785,78 @@ function renderKlineChart() {
   ctx.lineTo(w - padR, volTop - 6);
   ctx.stroke();
 
-  // Draw Launch Box (启动红框) behind candles
-  if (sig && sig.launch_start_idx !== null && sig.launch_end_idx !== null) {
-    const ls = sig.launch_start_idx - offset;
-    const le = sig.launch_end_idx - offset;
-    if (le >= 0 && ls < bars.length) {
-      const cStart = Math.max(0, ls);
-      const cEnd = Math.min(bars.length - 1, le);
-      let boxHi = -Infinity;
-      let boxLo = Infinity;
-      for (let i = cStart; i <= cEnd; i++) {
-        boxHi = Math.max(boxHi, bars[i].high);
-        boxLo = Math.min(boxLo, bars[i].low);
-      }
-      const bx1 = xAt(cStart) - candleW * 0.85;
-      const bx2 = xAt(cEnd) + candleW * 0.85;
-      const by1 = Math.max(padT + 2, yPrice(boxHi) - 18);
-      const by2 = Math.min(padT + priceH, yPrice(boxLo) + 8);
-
-      ctx.save();
-      ctx.fillStyle = "rgba(239, 68, 68, 0.06)";
-      ctx.strokeStyle = "rgba(239, 68, 68, 0.85)";
-      ctx.lineWidth = 1.4;
-      ctx.setLineDash([4, 3]);
-      ctx.fillRect(bx1, by1, bx2 - bx1, by2 - by1);
-      ctx.strokeRect(bx1, by1, bx2 - bx1, by2 - by1);
-      ctx.setLineDash([]);
-      ctx.fillStyle = "#f87171";
-      ctx.font = '600 11px "PingFang SC", sans-serif';
-      ctx.textAlign = "center";
-      ctx.fillText("启动", (bx1 + bx2) / 2, by1 - 5);
-      ctx.restore();
-
-      // Day numbering 1, 2, 3, 4, 5 inside launch box (and B-point day number)
-      ctx.save();
-      ctx.fillStyle = "#cbd5e1";
-      ctx.font = '600 10px "JetBrains Mono", monospace';
-      ctx.textAlign = "center";
-      for (let i = cStart; i <= cEnd; i++) {
-        const dayNum = i - ls + 1;
-        ctx.fillText(String(dayNum), xAt(i), yPrice(bars[i].high) - 5);
-      }
-      ctx.restore();
+  const drawLaunchBox = (lsGlobal, leGlobal, lsDate, leDate, isHistorical) => {
+    let ls = lsGlobal !== null && lsGlobal !== undefined ? lsGlobal - offset : -1;
+    let le = leGlobal !== null && leGlobal !== undefined ? leGlobal - offset : -1;
+    if (lsGlobal === null || lsGlobal === undefined) {
+      ls = visibleDateMap.has(lsDate) ? visibleDateMap.get(lsDate) : -1;
     }
+    if (leGlobal === null || leGlobal === undefined) {
+      le = visibleDateMap.has(leDate) ? visibleDateMap.get(leDate) : -1;
+    }
+    if ((lsGlobal === null || lsGlobal === undefined) && (ls < 0 || le < 0)) return;
+    if (le < 0 || ls >= bars.length) return;
+
+    const cStart = Math.max(0, ls);
+    const cEnd = Math.min(bars.length - 1, le);
+    if (cStart > cEnd) return;
+    let boxHi = -Infinity;
+    let boxLo = Infinity;
+    for (let i = cStart; i <= cEnd; i++) {
+      boxHi = Math.max(boxHi, bars[i].high);
+      boxLo = Math.min(boxLo, bars[i].low);
+    }
+    const bx1 = xAt(cStart) - candleW * 0.85;
+    const bx2 = xAt(cEnd) + candleW * 0.85;
+    const by1 = Math.max(padT + 2, yPrice(boxHi) - 18);
+    const by2 = Math.min(padT + priceH, yPrice(boxLo) + 8);
+
+    ctx.save();
+    ctx.fillStyle = isHistorical ? "rgba(168, 85, 247, 0.06)" : "rgba(239, 68, 68, 0.06)";
+    ctx.strokeStyle = isHistorical ? "rgba(192, 132, 252, 0.72)" : "rgba(239, 68, 68, 0.85)";
+    ctx.lineWidth = 1.3;
+    ctx.setLineDash([4, 3]);
+    ctx.fillRect(bx1, by1, bx2 - bx1, by2 - by1);
+    ctx.strokeRect(bx1, by1, bx2 - bx1, by2 - by1);
+    ctx.setLineDash([]);
+    ctx.fillStyle = isHistorical ? "#c084fc" : "#f87171";
+    ctx.font = '600 11px "PingFang SC", sans-serif';
+    ctx.textAlign = "center";
+    ctx.fillText(isHistorical ? "史启动" : "启动", (bx1 + bx2) / 2, by1 - 5);
+    ctx.restore();
+
+    ctx.save();
+    ctx.fillStyle = isHistorical ? "rgba(216, 180, 254, 0.85)" : "#cbd5e1";
+    ctx.font = '600 10px "JetBrains Mono", monospace';
+    ctx.textAlign = "center";
+    for (let i = cStart; i <= cEnd; i++) {
+      const dayNum = i - ls + 1;
+      ctx.fillText(String(dayNum), xAt(i), yPrice(bars[i].high) - 5);
+    }
+    ctx.restore();
+  };
+
+  // 1) Draw all earlier historical waves' launch boxes behind candles
+  for (const bp of allBPoints) {
+    if (bp.buy_date === primaryBuyDate) continue;
+    drawLaunchBox(
+      bp.launch_start_idx,
+      bp.launch_end_idx,
+      bp.launch_start_date,
+      bp.launch_end_date,
+      true
+    );
+  }
+
+  // 2) Draw active / primary wave launch box
+  if (sig && sig.launch_start_idx !== null && sig.launch_end_idx !== null) {
+    drawLaunchBox(
+      sig.launch_start_idx,
+      sig.launch_end_idx,
+      sig.launch_start_date,
+      sig.launch_end_date,
+      false
+    );
   }
 
   // Draw MA lines (MA5 amber, MA10 sky, MA20 slate)
@@ -653,7 +914,32 @@ function renderKlineChart() {
     ctx.fillRect(x - candleW / 2, vy, candleW, volTop + volH - vy);
   });
 
-  // Annotations: 起点 & B点 Arrows
+  // Annotations: ALL earlier historical B-points (起点 + 史B点)
+  for (const bp of allBPoints) {
+    if (bp.buy_date === primaryBuyDate) continue;
+    const oi = resolveVisIdx(bp.origin_idx, bp.origin_date);
+    if (oi >= 0) {
+      const ox = xAt(oi);
+      const oy = yPrice(bars[oi].high);
+      drawArrow(ctx, Math.min(w - 30, ox + 20), Math.max(16, oy - 32), ox, oy - 4, "#a78bfa", "史起点");
+    }
+    const bi = resolveVisIdx(bp.buy_idx, bp.buy_date);
+    if (bi >= 0) {
+      const bx = xAt(bi);
+      const by = yPrice(bars[bi].high);
+      drawArrow(
+        ctx,
+        Math.max(32, bx - 10),
+        Math.max(18, by - 36),
+        bx,
+        by - 4,
+        "#c084fc",
+        `史B(第${bp.buy_day_num}日)`
+      );
+    }
+  }
+
+  // Annotations: Primary / Current wave 起点 & B点 Arrows
   if (sig && sig.origin_idx !== null) {
     const oi = sig.origin_idx - offset;
     if (oi >= 0 && oi < bars.length) {
@@ -671,7 +957,7 @@ function renderKlineChart() {
     if (bi >= 0 && bi < bars.length) {
       const bx = xAt(bi);
       const by = yPrice(bars[bi].high);
-      drawArrow(ctx, bx - 10, Math.max(18, by - 36), bx, by - 4, "#f59e0b", `B点(第${sig.buy_day_num}日)`);
+      drawArrow(ctx, Math.max(32, bx - 10), Math.max(18, by - 36), bx, by - 4, "#f59e0b", `B点(第${sig.buy_day_num}日)`);
     }
   }
 
@@ -1136,7 +1422,11 @@ function initEvents() {
       document.querySelectorAll("#status-filter-pills .pill").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
       state.statusFilter = btn.dataset.filter;
-      renderScanTable();
+      if (state.statusFilter === "B_ARCHIVE") {
+        loadBPointArchive();
+      } else {
+        renderScanTable();
+      }
     });
   });
 
@@ -1229,9 +1519,9 @@ function initEvents() {
     const padL = 52;
     const padR = 14;
     const plotW = rect.width - padL - padR;
-    const visibleLen = Math.min(42, state.detailPayload.bars.length);
-    const idx = Math.floor(((x - padL) / plotW) * visibleLen);
-    if (idx >= 0 && idx < visibleLen && idx !== state.hoverIdx) {
+    const { bars: visible } = getVisibleKlineWindow(state.detailPayload.bars);
+    const idx = Math.floor(((x - padL) / plotW) * visible.length);
+    if (idx >= 0 && idx < visible.length && idx !== state.hoverIdx) {
       state.hoverIdx = idx;
       renderKlineChart();
     }
@@ -1248,8 +1538,7 @@ function initEvents() {
     const padL = 52;
     const padR = 14;
     const plotW = rect.width - padL - padR;
-    const allBars = state.detailPayload.bars;
-    const visible = allBars.slice(-42);
+    const { bars: visible } = getVisibleKlineWindow(state.detailPayload.bars);
     const idx = Math.floor(((x - padL) / plotW) * visible.length);
     if (idx >= 0 && idx < visible.length) {
       const sym = state.detailPayload.analysis?.symbol;

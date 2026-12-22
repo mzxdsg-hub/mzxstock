@@ -88,13 +88,14 @@ _prewarm_stop = threading.Event()
 
 
 def _prewarm_loop() -> None:
-    """Background daemon: pre-warms hot pool & sentiment every 10 min in trading hours, locked after close."""
+    """Background daemon: pre-warms hot pool & permanently archives B-points every 10 min in trading hours."""
     # Give uvicorn 2 seconds to finish binding before first gentle warm
     if _prewarm_stop.wait(2.0):
         return
     while not _prewarm_stop.is_set():
         try:
             _tencent_provider.warm_hot_pool(top_n=30)
+            api_scan(ScanRequest(source="live"))
         except Exception:
             pass
         wait_sec = 600.0 if _tencent_provider._is_market_hours() else 1800.0
@@ -299,6 +300,7 @@ def api_scan(req: ScanRequest):
         "FILTERED": 0,
         "WATCH": 0,
     }
+    to_archive: list[dict] = []
     for symbol, name, sector, hot_rank, df in pool:
         res, _ = analyze_stock(
             df,
@@ -309,6 +311,8 @@ def api_scan(req: ScanRequest):
             hot_rank=hot_rank,
         )
         counts[res.status] = counts.get(res.status, 0) + 1
+        if res.all_b_points:
+            to_archive.extend(res.all_b_points)
         row_dict = res.model_dump()
         t_info = ths_meta.get(symbol)
         if t_info:
@@ -320,6 +324,14 @@ def api_scan(req: ScanRequest):
             row_dict["ths_reason"] = ""
             row_dict["ths_concepts"] = []
         items.append(row_dict)
+
+    if to_archive:
+        try:
+            _accumulator_store.upsert_b_points(to_archive, source=actual_source)
+        except Exception:
+            pass
+
+    archive_summary = _accumulator_store.get_b_point_history_summary(source=actual_source)
 
     order = {
         "BUY_SIGNAL": 0,
@@ -348,6 +360,32 @@ def api_scan(req: ScanRequest):
         "notice": notice,
         "total": len(items),
         "counts": counts,
+        "b_point_archive_count": archive_summary["total"],
+        "b_point_archive_summary": archive_summary,
+        "items": items,
+    }
+
+
+@app.get("/api/b-points/history")
+def api_b_point_history(
+    source: Literal["live", "sample"] = "live",
+    symbol: str = "",
+    limit: int = 200,
+):
+    sym = symbol.strip()
+    if sym and not SYMBOL_RE.fullmatch(sym):
+        raise HTTPException(status_code=400, detail="股票代码格式无效")
+    items = _accumulator_store.list_b_point_history(
+        source=source,
+        symbol=sym or None,
+        limit=max(1, min(500, limit)),
+    )
+    summary = _accumulator_store.get_b_point_history_summary(source=source)
+    return {
+        "source": source,
+        "symbol": sym,
+        "summary": summary,
+        "total": len(items),
         "items": items,
     }
 
@@ -377,7 +415,7 @@ def api_stock_detail(symbol: str, req: StockDetailRequest):
         errs: list[str] = []
         for label, provider in (("腾讯财经", _tencent_provider), ("AKShare", _akshare_provider)):
             try:
-                cand = provider.get_kline(code, days=90)
+                cand = provider.get_kline(code, days=120)
                 if not cand.empty:
                     df = cand
                     break
@@ -399,6 +437,12 @@ def api_stock_detail(symbol: str, req: StockDetailRequest):
         sector=sector,
         hot_rank=hot_rank,
     )
+
+    if analysis.all_b_points:
+        try:
+            _accumulator_store.upsert_b_points(analysis.all_b_points, source=actual_source)
+        except Exception:
+            pass
 
     # Intraday ticks, F10 profile, and benchmark index (parallelized for cold cache; <30ms when pre-warmed)
     intraday: dict = {"symbol": code, "date": "", "prev_close": 0.0, "ticks": []}
@@ -462,8 +506,11 @@ def api_stock_detail(symbol: str, req: StockDetailRequest):
                 profile["concepts"] = list(ths_info["concept_tags"])
 
     bars = []
+    date_to_idx: dict[str, int] = {}
     for idx, row in enriched.iterrows():
         tr = float(row["turnover_rate"]) if "turnover_rate" in enriched.columns and row["turnover_rate"] == row["turnover_rate"] else 0.0
+        d_str = str(row["date"])[:10]
+        date_to_idx[d_str] = int(idx)
         bars.append(
             {
                 "idx": int(idx),
@@ -488,6 +535,21 @@ def api_stock_detail(symbol: str, req: StockDetailRequest):
             }
         )
 
+    # Merge live-computed all_b_points with SQLite permanent archive (so older >120d B-points never disappear!)
+    merged_bp: dict[str, dict] = {}
+    for archived in _accumulator_store.list_b_point_history(source=actual_source, symbol=code, limit=100):
+        bd = archived["buy_date"]
+        merged_bp[bd] = {
+            **archived,
+            "origin_idx": date_to_idx.get(archived.get("origin_date") or ""),
+            "launch_start_idx": date_to_idx.get(archived.get("launch_start_date") or ""),
+            "launch_end_idx": date_to_idx.get(archived.get("launch_end_date") or ""),
+            "buy_idx": date_to_idx.get(bd),
+        }
+    for cur_bp in analysis.all_b_points:
+        merged_bp[cur_bp["buy_date"]] = cur_bp
+    b_point_history = sorted(merged_bp.values(), key=lambda x: x["buy_date"], reverse=True)
+
     # 3-tier abnormal fluctuation evaluation (1.1.2 单股分级异动提醒)
     anomaly = evaluate_stock_anomaly(df, bench_df, symbol=code, name=name)
 
@@ -495,6 +557,7 @@ def api_stock_detail(symbol: str, req: StockDetailRequest):
         "source": actual_source,
         "notice": notice,
         "analysis": analysis.model_dump(),
+        "b_point_history": b_point_history,
         "profile": profile,
         "anomaly": anomaly.model_dump(),
         "bars": bars,

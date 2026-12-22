@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>mzxstock · 选股大盘与短线量化终端</title>
   <meta name="description" content="跟随资金与情绪的A股选股大盘、三级异动监控、资金抢筹与历史回测终端" />
-  <link rel="stylesheet" href="/static/styles.css?v=22" />
+  <link rel="stylesheet" href="/static/styles.css?v=23" />
 </head>
 <body>
   <header class="topbar">
@@ -385,12 +385,13 @@
                 <button class="pill" data-filter="BUY_SIGNAL">今日B点</button>
                 <button class="pill" data-filter="CANDIDATE_ALL">备选池</button>
                 <button class="pill" data-filter="EXPIRED_BUY">历史B点</button>
+                <button class="pill" data-filter="B_ARCHIVE" id="pill-b-archive" title="查看数据库永久留存的全部历史B点记录">历史B点库</button>
                 <button class="pill" data-filter="FILTERED">已过滤</button>
               </div>
             </div>
             <div class="table-wrap full-page-table">
               <table class="data-table" id="scan-table">
-                <thead>
+                <thead id="scan-thead">
                   <tr>
                     <th>人气</th>
                     <th>标的</th>
@@ -420,6 +421,7 @@
                 <span class="legend-item"><i class="dot dot-origin"></i>起点(1.5-3x量)</span>
                 <span class="legend-item"><i class="dot dot-launch"></i>启动连板框</span>
                 <span class="legend-item"><i class="dot dot-buy"></i>B点(首阴)</span>
+                <span class="legend-item"><i class="dot dot-hist-buy"></i>历史B点(全留存)</span>
                 <span class="legend-item"><i class="dot dot-lu"></i>涨停板</span>
               </div>
             </div>
@@ -449,6 +451,7 @@
             <div class="signal-breakdown" id="signal-breakdown">
               <div class="breakdown-title">策略逻辑拆解与风控评估</div>
               <ul id="signal-reasons" class="reasons-list"></ul>
+              <div class="bpoint-history-box hidden" id="stock-bpoint-history"></div>
             </div>
           </div>
         </div>
@@ -1808,7 +1811,7 @@
   <!-- Sprint 2 Floating 3-Color Toast Alert Stack -->
   <div id="v2-toast-stack" class="v2-toast-stack" aria-live="assertive"></div>
 
-  <script src="/static/app.js?v=21"></script>
+  <script src="/static/app.js?v=23"></script>
   <script src="/static/hover_preview.js?v=21"></script>
   <script src="/static/modules.js?v=22"></script>
   <script src="/static/v2hub.js?v=21"></script>

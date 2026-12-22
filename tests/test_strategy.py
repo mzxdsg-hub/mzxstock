@@ -1207,6 +1207,63 @@ def test_multi_board_full_market_ths_pool_and_touched_mode(monkeypatch):
     assert [x["symbol"] for x in r2.json()["items"]] == ["600171", "600343"]
 
 
+def test_all_historical_b_points_preserved_and_archived(tmp_path):
+    """All multi-wave historical B-points are preserved on K-line detail AND permanently archived in SQLite."""
+    from mzxstock.accumulator.store import AccumulatorStore
+    from mzxstock.web.app import _accumulator_store
+
+    # 1. Multi-wave stock 600611 (大众交通) preserves BOTH Wave 1 and Wave 2 B-points
+    sp = SampleDataProvider()
+    df = sp.get_kline("600611")
+    res, _ = analyze_stock(df, symbol="600611", name="大众交通", params=StrategyParams(), hot_rank=5)
+    assert len(res.all_b_points) == 2
+    assert [bp["buy_date"] for bp in res.all_b_points] == ["2025-02-20", "2025-03-21"]
+    assert res.all_b_points[0]["ret_t3"] is not None
+    assert res.all_b_points[0]["max_gain_t5"] is not None
+
+    # 2. SQLite archive preserves ancient B-points forever without overwriting earlier dates
+    store = AccumulatorStore(tmp_path / "bp_hist.db")
+    store.upsert_b_points(
+        [{"symbol": "600611", "name": "大众交通", "buy_date": "2024-11-08", "buy_day_num": 5, "buy_close": 9.5, "score": 88.0, "max_gain_t5": 12.4}],
+        source="sample",
+    )
+    store.upsert_b_points(res.all_b_points, source="sample")
+    archived = store.list_b_point_history(source="sample", symbol="600611")
+    assert [x["buy_date"] for x in archived] == ["2025-03-21", "2025-02-20", "2024-11-08"]
+    summary = store.get_b_point_history_summary(source="sample")
+    assert summary["total"] == 3 and summary["distinct_symbols"] == 1
+
+    # 3. API end-to-end: /api/scan archives all B-points, /api/b-points/history lists them,
+    #    and /api/stock/600611 merges SQLite older B-points into b_point_history
+    _accumulator_store.upsert_b_points(
+        [{"symbol": "600611", "name": "大众交通", "buy_date": "2024-10-15", "buy_day_num": 4, "buy_close": 8.8, "score": 84.0}],
+        source="sample",
+    )
+    client = TestClient(app)
+    r_scan = client.post("/api/scan", json={"source": "sample"})
+    assert r_scan.status_code == 200
+    sd = r_scan.json()
+    assert sd["b_point_archive_count"] >= 8
+
+    r_hist = client.get("/api/b-points/history?source=sample")
+    assert r_hist.status_code == 200
+    hd = r_hist.json()
+    assert hd["total"] >= 8
+
+    r_det = client.post("/api/stock/600611", json={"source": "sample"})
+    assert r_det.status_code == 200
+    bph = r_det.json()["b_point_history"]
+    bp_dates = [x["buy_date"] for x in bph]
+    assert "2025-03-21" in bp_dates
+    assert "2025-02-20" in bp_dates
+    assert "2024-10-15" in bp_dates  # older archived B-point beyond current K-line window is still preserved!
+
+    html = client.get("/").text
+    assert 'id="pill-b-archive"' in html
+    assert 'id="stock-bpoint-history"' in html
+
+
+
 
 
 

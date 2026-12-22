@@ -208,6 +208,46 @@ class AccumulatorStore:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS b_point_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source TEXT NOT NULL DEFAULT 'live',
+                    strategy_id TEXT NOT NULL DEFAULT '01_first_yin',
+                    symbol TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    sector TEXT NOT NULL DEFAULT '',
+                    origin_date TEXT NOT NULL DEFAULT '',
+                    origin_vol_ratio REAL NOT NULL DEFAULT 0,
+                    launch_start_date TEXT NOT NULL DEFAULT '',
+                    launch_end_date TEXT NOT NULL DEFAULT '',
+                    consecutive_limit_ups INTEGER NOT NULL DEFAULT 0,
+                    buy_date TEXT NOT NULL,
+                    buy_day_num INTEGER NOT NULL DEFAULT 0,
+                    buy_close REAL NOT NULL DEFAULT 0,
+                    buy_pct_chg REAL NOT NULL DEFAULT 0,
+                    buy_amplitude_pct REAL NOT NULL DEFAULT 0,
+                    buy_low_pct REAL NOT NULL DEFAULT 0,
+                    is_ditian_like INTEGER NOT NULL DEFAULT 0,
+                    score REAL NOT NULL DEFAULT 0,
+                    risk_level TEXT NOT NULL DEFAULT '中',
+                    ret_t1 REAL,
+                    ret_t3 REAL,
+                    ret_t5 REAL,
+                    max_gain_t5 REAL,
+                    reasons_json TEXT NOT NULL DEFAULT '[]',
+                    first_seen_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(source, strategy_id, symbol, buy_date)
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_b_point_hist_date ON b_point_history(source, buy_date DESC)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_b_point_hist_sym ON b_point_history(source, symbol, buy_date DESC)"
+            )
 
     def log_daily_regime(self, regime: dict[str, Any]) -> None:
         dt = str(regime.get("date") or "").strip()
@@ -1055,5 +1095,200 @@ class AccumulatorStore:
             {"trade_date": r[0], "report": json.loads(r[1]) if r[1] else {}, "updated_at": r[2]}
             for r in rows
         ]
+
+    # ------------------------------------------------------------
+    # Permanent Historical B-Point Archive (全量永久留存历史B点)
+    # ------------------------------------------------------------
+    def upsert_b_points(
+        self,
+        records: list[dict[str, Any]],
+        *,
+        source: str = "live",
+        strategy_id: str = "01_first_yin",
+    ) -> int:
+        if not records:
+            return 0
+        now_s = datetime.now(_CST).strftime("%Y-%m-%d %H:%M:%S")
+        saved = 0
+        with self._lock, self._connect() as conn:
+            for rec in records:
+                sym = str(rec.get("symbol") or "").strip()
+                bdate = str(rec.get("buy_date") or "").strip()[:10]
+                if not sym or not bdate:
+                    continue
+                conn.execute(
+                    """
+                    INSERT INTO b_point_history (
+                        source, strategy_id, symbol, name, sector,
+                        origin_date, origin_vol_ratio, launch_start_date, launch_end_date,
+                        consecutive_limit_ups, buy_date, buy_day_num, buy_close,
+                        buy_pct_chg, buy_amplitude_pct, buy_low_pct, is_ditian_like,
+                        score, risk_level, ret_t1, ret_t3, ret_t5, max_gain_t5,
+                        reasons_json, first_seen_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(source, strategy_id, symbol, buy_date) DO UPDATE SET
+                        name = CASE WHEN excluded.name != '' THEN excluded.name ELSE b_point_history.name END,
+                        sector = CASE WHEN excluded.sector != '' THEN excluded.sector ELSE b_point_history.sector END,
+                        origin_date = CASE WHEN excluded.origin_date != '' THEN excluded.origin_date ELSE b_point_history.origin_date END,
+                        origin_vol_ratio = CASE WHEN excluded.origin_vol_ratio > 0 THEN excluded.origin_vol_ratio ELSE b_point_history.origin_vol_ratio END,
+                        launch_start_date = CASE WHEN excluded.launch_start_date != '' THEN excluded.launch_start_date ELSE b_point_history.launch_start_date END,
+                        launch_end_date = CASE WHEN excluded.launch_end_date != '' THEN excluded.launch_end_date ELSE b_point_history.launch_end_date END,
+                        consecutive_limit_ups = CASE WHEN excluded.consecutive_limit_ups > 0 THEN excluded.consecutive_limit_ups ELSE b_point_history.consecutive_limit_ups END,
+                        buy_day_num = CASE WHEN excluded.buy_day_num > 0 THEN excluded.buy_day_num ELSE b_point_history.buy_day_num END,
+                        buy_close = CASE WHEN excluded.buy_close > 0 THEN excluded.buy_close ELSE b_point_history.buy_close END,
+                        buy_pct_chg = excluded.buy_pct_chg,
+                        buy_amplitude_pct = CASE WHEN excluded.buy_amplitude_pct > 0 THEN excluded.buy_amplitude_pct ELSE b_point_history.buy_amplitude_pct END,
+                        buy_low_pct = excluded.buy_low_pct,
+                        is_ditian_like = excluded.is_ditian_like,
+                        score = CASE WHEN excluded.score > 0 THEN excluded.score ELSE b_point_history.score END,
+                        risk_level = excluded.risk_level,
+                        ret_t1 = COALESCE(excluded.ret_t1, b_point_history.ret_t1),
+                        ret_t3 = COALESCE(excluded.ret_t3, b_point_history.ret_t3),
+                        ret_t5 = COALESCE(excluded.ret_t5, b_point_history.ret_t5),
+                        max_gain_t5 = COALESCE(excluded.max_gain_t5, b_point_history.max_gain_t5),
+                        reasons_json = CASE WHEN excluded.reasons_json != '[]' THEN excluded.reasons_json ELSE b_point_history.reasons_json END,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        source,
+                        strategy_id,
+                        sym,
+                        str(rec.get("name") or sym),
+                        str(rec.get("sector") or ""),
+                        str(rec.get("origin_date") or "")[:10],
+                        float(rec.get("origin_vol_ratio") or 0.0),
+                        str(rec.get("launch_start_date") or "")[:10],
+                        str(rec.get("launch_end_date") or "")[:10],
+                        int(rec.get("consecutive_limit_ups") or 0),
+                        bdate,
+                        int(rec.get("buy_day_num") or 0),
+                        round(float(rec.get("buy_close") or 0.0), 2),
+                        round(float(rec.get("buy_pct_chg") or 0.0), 2),
+                        round(float(rec.get("buy_amplitude_pct") or 0.0), 2),
+                        round(float(rec.get("buy_low_pct") or 0.0), 2),
+                        1 if rec.get("is_ditian_like") else 0,
+                        round(float(rec.get("score") or 0.0), 1),
+                        str(rec.get("risk_level") or "中"),
+                        rec.get("ret_t1"),
+                        rec.get("ret_t3"),
+                        rec.get("ret_t5"),
+                        rec.get("max_gain_t5"),
+                        json.dumps(rec.get("reasons") or [], ensure_ascii=False),
+                        now_s,
+                        now_s,
+                    ),
+                )
+                saved += 1
+        return saved
+
+    def list_b_point_history(
+        self,
+        *,
+        source: str = "live",
+        symbol: str | None = None,
+        strategy_id: str = "01_first_yin",
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        limit = max(1, min(1000, int(limit)))
+        with self._lock, self._connect() as conn:
+            if symbol:
+                rows = conn.execute(
+                    """
+                    SELECT id, symbol, name, sector, origin_date, origin_vol_ratio,
+                           launch_start_date, launch_end_date, consecutive_limit_ups,
+                           buy_date, buy_day_num, buy_close, buy_pct_chg, buy_amplitude_pct,
+                           buy_low_pct, is_ditian_like, score, risk_level,
+                           ret_t1, ret_t3, ret_t5, max_gain_t5, reasons_json,
+                           first_seen_at, updated_at
+                    FROM b_point_history
+                    WHERE source = ? AND strategy_id = ? AND symbol = ?
+                    ORDER BY buy_date DESC
+                    LIMIT ?
+                    """,
+                    (source, strategy_id, symbol.strip(), limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT id, symbol, name, sector, origin_date, origin_vol_ratio,
+                           launch_start_date, launch_end_date, consecutive_limit_ups,
+                           buy_date, buy_day_num, buy_close, buy_pct_chg, buy_amplitude_pct,
+                           buy_low_pct, is_ditian_like, score, risk_level,
+                           ret_t1, ret_t3, ret_t5, max_gain_t5, reasons_json,
+                           first_seen_at, updated_at
+                    FROM b_point_history
+                    WHERE source = ? AND strategy_id = ?
+                    ORDER BY buy_date DESC, score DESC
+                    LIMIT ?
+                    """,
+                    (source, strategy_id, limit),
+                ).fetchall()
+        return [
+            {
+                "id": r[0],
+                "symbol": r[1],
+                "name": r[2],
+                "sector": r[3],
+                "origin_date": r[4],
+                "origin_vol_ratio": r[5],
+                "launch_start_date": r[6],
+                "launch_end_date": r[7],
+                "consecutive_limit_ups": r[8],
+                "buy_date": r[9],
+                "buy_day_num": r[10],
+                "buy_close": r[11],
+                "buy_pct_chg": r[12],
+                "buy_amplitude_pct": r[13],
+                "buy_low_pct": r[14],
+                "is_ditian_like": bool(r[15]),
+                "score": r[16],
+                "risk_level": r[17],
+                "ret_t1": r[18],
+                "ret_t3": r[19],
+                "ret_t5": r[20],
+                "max_gain_t5": r[21],
+                "reasons": json.loads(r[22]) if r[22] else [],
+                "first_seen_at": r[23],
+                "updated_at": r[24],
+            }
+            for r in rows
+        ]
+
+    def get_b_point_history_summary(
+        self,
+        *,
+        source: str = "live",
+        strategy_id: str = "01_first_yin",
+    ) -> dict[str, Any]:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT COUNT(*),
+                       COUNT(DISTINCT symbol),
+                       SUM(CASE WHEN max_gain_t5 IS NOT NULL AND max_gain_t5 >= 3.0 THEN 1 ELSE 0 END),
+                       SUM(CASE WHEN max_gain_t5 IS NOT NULL THEN 1 ELSE 0 END),
+                       AVG(max_gain_t5),
+                       AVG(ret_t3)
+                FROM b_point_history
+                WHERE source = ? AND strategy_id = ?
+                """,
+                (source, strategy_id),
+            ).fetchone()
+        total = int(row[0] or 0)
+        distinct_syms = int(row[1] or 0)
+        win5_hits = int(row[2] or 0)
+        win5_eval = int(row[3] or 0)
+        avg_max_t5 = round(float(row[4]), 2) if row[4] is not None else None
+        avg_ret_t3 = round(float(row[5]), 2) if row[5] is not None else None
+        win_rate_5d_3pct = round(win5_hits / win5_eval * 100.0, 1) if win5_eval > 0 else None
+        return {
+            "total": total,
+            "distinct_symbols": distinct_syms,
+            "evaluated_5d_count": win5_eval,
+            "win_rate_5d_impulse_pct": win_rate_5d_3pct,
+            "avg_max_gain_t5_pct": avg_max_t5,
+            "avg_ret_t3_pct": avg_ret_t3,
+        }
+
 
 
