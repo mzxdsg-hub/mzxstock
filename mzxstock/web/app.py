@@ -227,7 +227,7 @@ class BacktestRequest(BaseModel):
 
 
 def _load_dataset_pool(source: Literal["sample", "live"], top_n: int):
-    """Load (symbol, name, sector, hot_rank, df) list with graceful fallback info."""
+    """Load (symbol, name, sector, hot_rank, df) list merging THS Hot Top N + recent >=2-board leaders."""
     notice: Optional[str] = None
     actual_source = source
 
@@ -235,28 +235,40 @@ def _load_dataset_pool(source: Literal["sample", "live"], top_n: int):
         errors: list[str] = []
         for label, provider in (("腾讯财经", _tencent_provider), ("AKShare", _akshare_provider)):
             try:
-                hot = provider.get_hot_stocks(top_n=top_n)
+                hot = list(provider.get_hot_stocks(top_n=top_n))
                 if provider is _tencent_provider:
+                    seen_syms = {s.symbol for s in hot}
+                    try:
+                        consec_leaders = _tencent_provider.get_recent_consecutive_leaders(
+                            window_days=10, min_consec=2, limit=25
+                        )
+                        for ld in consec_leaders:
+                            if ld.symbol not in seen_syms:
+                                seen_syms.add(ld.symbol)
+                                hot.append(ld)
+                    except Exception:
+                        pass
                     try:
                         _tencent_provider.get_realtime_quotes_batch([s.symbol for s in hot])
                     except Exception:
                         pass
                 pool = []
                 kline_err: Optional[str] = None
-                with ThreadPoolExecutor(max_workers=3) as ex:
+                with ThreadPoolExecutor(max_workers=4) as ex:
                     fut_map = {ex.submit(provider.get_kline, s.symbol, 90): s for s in hot}
                     for fut in as_completed(fut_map):
                         s = fut_map[fut]
                         try:
                             df = fut.result()
                             if not df.empty:
-                                pool.append((s.symbol, s.name, s.sector, s.hot_rank, df))
+                                eff_rank = s.hot_rank if (s.hot_rank and s.hot_rank > 0) else None
+                                pool.append((s.symbol, s.name, s.sector, eff_rank, df))
                         except Exception as exc:
                             if kline_err is None:
                                 kline_err = f"{s.symbol}: {exc}"
                             continue
                 if pool:
-                    pool.sort(key=lambda x: x[3] or 999)
+                    pool.sort(key=lambda x: x[3] if x[3] is not None else 999)
                     return pool, actual_source, notice
                 errors.append(f"{label} K线为空({kline_err or '无数据'})")
             except Exception as exc:
@@ -291,6 +303,7 @@ def api_cache_status():
 def api_scan(req: ScanRequest):
     pool, actual_source, notice = _load_dataset_pool(req.source, req.strategy.hot_rank_top_n)
     ths_meta = _tencent_provider.get_ths_hot_meta_map() if actual_source == "live" else {}
+    consec_reasons = _tencent_provider.get_consec_leader_reason_map() if actual_source == "live" else {}
     items = []
     counts = {
         "BUY_SIGNAL": 0,
@@ -317,11 +330,11 @@ def api_scan(req: ScanRequest):
         t_info = ths_meta.get(symbol)
         if t_info:
             row_dict["ths_popularity_tag"] = t_info.get("popularity_tag") or ""
-            row_dict["ths_reason"] = t_info.get("analyse_title") or ""
+            row_dict["ths_reason"] = t_info.get("analyse_title") or consec_reasons.get(symbol, "")
             row_dict["ths_concepts"] = t_info.get("concept_tags") or []
         else:
             row_dict["ths_popularity_tag"] = ""
-            row_dict["ths_reason"] = ""
+            row_dict["ths_reason"] = consec_reasons.get(symbol, "")
             row_dict["ths_concepts"] = []
         items.append(row_dict)
 
@@ -348,11 +361,15 @@ def api_scan(req: ScanRequest):
             x.get("hot_rank") or 999,
         )
     )
-    hot_source = (
-        "同花顺实时热榜"
-        if any(str(it.get("sector", "")).startswith("同花顺") for it in items)
-        else ("内置样本" if actual_source == "sample" else "腾讯资金热榜(兜底)")
-    )
+    has_ths_hot = any(str(it.get("sector", "")).startswith("同花顺") for it in items)
+    has_consec_pool = any(str(it.get("sector", "")).startswith("连板龙池") for it in items)
+    if has_ths_hot and has_consec_pool:
+        hot_source = "同花顺热榜 + 全市场连板池"
+    elif has_ths_hot:
+        hot_source = "同花顺实时热榜"
+    else:
+        hot_source = "内置样本" if actual_source == "sample" else "腾讯资金热榜(兜底)"
+
     return {
         "source": actual_source,
         "hot_source": hot_source,
@@ -496,14 +513,18 @@ def api_stock_detail(symbol: str, req: StockDetailRequest):
 
         # Enrich profile with 同花顺实时热榜 rank, popularity tag, and surge reason (0 extra requests when cached)
         ths_info = _tencent_provider.get_ths_hot_meta_map().get(code)
+        consec_reason = _tencent_provider.get_consec_leader_reason_map().get(code, "")
         if ths_info:
             profile = dict(profile)
             profile["ths_rank"] = ths_info.get("order")
             profile["ths_popularity_tag"] = ths_info.get("popularity_tag") or ""
-            profile["ths_reason"] = ths_info.get("analyse_title") or ""
+            profile["ths_reason"] = ths_info.get("analyse_title") or consec_reason
             profile["ths_analyse"] = ths_info.get("analyse") or ""
             if not profile.get("concepts") and ths_info.get("concept_tags"):
                 profile["concepts"] = list(ths_info["concept_tags"])
+        elif consec_reason:
+            profile = dict(profile)
+            profile["ths_reason"] = consec_reason
 
     bars = []
     date_to_idx: dict[str, int] = {}

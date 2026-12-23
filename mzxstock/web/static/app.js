@@ -351,9 +351,12 @@ function renderScanTable() {
       const reasonLine = item.ths_reason
         ? `<span class="ths-reason-mini" title="${escHtml(item.ths_reason)}">${escHtml(item.ths_reason)}</span>`
         : "";
+      const rankCell = item.hot_rank
+        ? `<span class="muted">#${escHtml(item.hot_rank)}</span>`
+        : `<span class="badge badge-watch" style="font-size:10px;padding:1px 5px;" title="来自全市场近10日连板龙池（未进散户热榜Top N）">连板池</span>`;
       return `
         <tr class="${selected}" data-symbol="${escHtml(item.symbol)}" data-name="${escHtml(item.name)}" data-sector="${escHtml(item.sector || "")}" data-rank="${escHtml(item.hot_rank || "")}">
-          <td class="muted">#${escHtml(item.hot_rank || "-")}</td>
+          <td>${rankCell}</td>
           <td>
             <div class="stock-cell">
               <span class="stock-name">${escHtml(item.name)}${hitTag}${bpCountTag}</span>
@@ -945,7 +948,10 @@ function renderKlineChart() {
     if (oi >= 0 && oi < bars.length) {
       const ox = xAt(oi);
       const oy = yPrice(bars[oi].high);
-      drawArrow(ctx, Math.min(w - 30, ox + 24), Math.max(16, oy - 36), ox, oy - 4, "#38bdf8", "起点");
+      const isDirectLaunch = sig.origin_idx === sig.launch_start_idx;
+      const fromX = isDirectLaunch ? Math.max(26, ox - 22) : Math.min(w - 30, ox + 24);
+      const fromY = isDirectLaunch ? Math.max(16, oy - 40) : Math.max(16, oy - 36);
+      drawArrow(ctx, fromX, fromY, ox, oy - (isDirectLaunch ? 14 : 4), "#38bdf8", "起点");
       // Also highlight volume bar at origin
       const ovy = yVol(bars[oi].volume);
       drawArrow(ctx, ox, Math.min(h - 4, ovy + 22), ox, ovy + 3, "#38bdf8", "", false);

@@ -217,7 +217,8 @@ def test_b_point_amplitude_4_and_optional_below_zero():
     res_default, _ = analyze_stock(df, symbol="000002", name="测试龙头", params=default_params, hot_rank=1)
     assert res_default.status == "BUY_SIGNAL"
     assert res_default.signal is not None
-    assert res_default.signal.buy_day_num == 4
+    assert res_default.signal.consecutive_limit_ups == 4
+    assert res_default.signal.buy_day_num == 5
 
     strict_params = StrategyParams(require_intraday_below_zero=True)
     res_strict, _ = analyze_stock(df, symbol="000002", name="测试龙头", params=strict_params, hot_rank=1)
@@ -1261,6 +1262,60 @@ def test_all_historical_b_points_preserved_and_archived(tmp_path):
     html = client.get("/").text
     assert 'id="pill-b-archive"' in html
     assert 'id="stock-bpoint-history"' in html
+
+
+def test_sanxing_xincai_direct_3board_first_yin_and_leader_pool(tmp_path, monkeypatch):
+    """Direct 3-board streak from origin_idx triggers Day-4 B-point (三星新材 603578) and merges into live pool."""
+    import pandas as pd
+    from mzxstock.data.tencent_provider import TencentProvider
+
+    # 1. Exact 三星新材 (603578) K-line structure: quiet base -> 3 direct boards (1.78x origin) -> Day-4 first yin (-4.57%, amp 14.11%)
+    rows = [
+        {"date": "2026-12-10", "open": 7.77, "high": 7.97, "low": 7.71, "close": 7.90, "volume": 67000},
+        {"date": "2026-12-11", "open": 7.80, "high": 8.03, "low": 7.72, "close": 8.03, "volume": 84000},
+        {"date": "2026-12-14", "open": 8.05, "high": 8.16, "low": 7.92, "close": 8.00, "volume": 70000},
+        {"date": "2026-12-15", "open": 7.92, "high": 8.05, "low": 7.76, "close": 7.76, "volume": 113000},
+        {"date": "2026-12-16", "open": 7.68, "high": 7.76, "low": 7.40, "close": 7.40, "volume": 162000},
+        {"date": "2026-12-17", "open": 7.56, "high": 8.14, "low": 7.53, "close": 8.14, "volume": 177000},  # Board 1 (origin ~1.78x)
+        {"date": "2026-12-18", "open": 8.45, "high": 8.95, "low": 8.16, "close": 8.95, "volume": 500000},  # Board 2
+        {"date": "2026-12-21", "open": 9.10, "high": 9.85, "low": 9.10, "close": 9.85, "volume": 520000},  # Board 3
+        {"date": "2026-12-22", "open": 9.50, "high": 10.78, "low": 9.39, "close": 9.40, "volume": 313800}, # Day 4 First Yin!
+    ]
+    df = pd.DataFrame(rows)
+    res, _ = analyze_stock(df, symbol="603578", name="三星新材", params=StrategyParams())
+    assert res.status == "BUY_SIGNAL"
+    assert res.signal is not None
+    assert res.signal.consecutive_limit_ups == 3
+    assert res.signal.buy_day_num == 4
+    assert res.signal.buy_date == "2026-12-22"
+
+    # Next day rebound (+8.51%, intraday limit-up 10.34): archived as 1-day-ago historical B-point with T+1 & max_gain_t5
+    df_rebound = pd.concat(
+        [df, pd.DataFrame([{"date": "2026-12-23", "open": 9.41, "high": 10.34, "low": 9.38, "close": 10.20, "volume": 262700}])],
+        ignore_index=True,
+    )
+    res2, _ = analyze_stock(df_rebound, symbol="603578", name="三星新材", params=StrategyParams())
+    assert res2.status == "EXPIRED_BUY"
+    assert len(res2.all_b_points) == 1
+    assert res2.all_b_points[0]["buy_date"] == "2026-12-22"
+    assert res2.all_b_points[0]["ret_t1"] == 8.51
+    assert res2.all_b_points[0]["max_gain_t5"] == 10.0
+
+    # 2. get_recent_consecutive_leaders collects >=2 consecutive sealed limit-ups and skips ST/BJ/isolated 1-board
+    tp = TencentProvider(cache_dir=tmp_path / "tp_cache")
+    monkeypatch.setattr(tp, "get_recent_trading_dates", lambda n=10: ["20261217", "20261218", "20261221", "20261222"])
+    pools = {
+        "20261217": {"date": "20261217", "limit_up": [{"symbol": "603578", "name": "三星新材", "reason": "光伏玻璃", "is_new": 0}, {"symbol": "600001", "name": "单板股", "reason": "测试", "is_new": 0}]},
+        "20261218": {"date": "20261218", "limit_up": [{"symbol": "603578", "name": "三星新材", "reason": "光伏玻璃", "is_new": 0}, {"symbol": "000002", "name": "ST测试", "reason": "ST", "is_new": 0}]},
+        "20261221": {"date": "20261221", "limit_up": [{"symbol": "603578", "name": "三星新材", "reason": "光伏玻璃+低温玻璃", "is_new": 0}, {"symbol": "000002", "name": "ST测试", "reason": "ST", "is_new": 0}]},
+        "20261222": {"date": "20261222", "limit_up": [{"symbol": "600001", "name": "单板股", "reason": "隔日单板非连板", "is_new": 0}]},
+    }
+    monkeypatch.setattr(tp, "get_ths_daily_limit_pools", lambda d8: pools[d8])
+    leaders = tp.get_recent_consecutive_leaders(window_days=4, min_consec=2, limit=20)
+    assert [x.symbol for x in leaders] == ["603578"]
+    assert leaders[0].sector == "连板龙池·3连板"
+    assert tp.get_consec_leader_reason_map()["603578"] == "光伏玻璃+低温玻璃"
+
 
 
 

@@ -139,10 +139,10 @@ def _evaluate_single_wave(
     origin_date = str(df["date"].iloc[origin_idx])
     origin_pct = float(df["pct_chg"].iloc[origin_idx])
 
-    # Step 2: 起点后每5个交易日为一个周期，2个周期内(1..10日)寻找连续>=2日涨停
-    search_start = origin_idx + 1
-    search_end = min(window_end, origin_idx + params.cycle_days * params.max_cycles)
-    if search_start > window_end:
+    # Step 2: 起点起2个周期内(0..10日)寻找连续>=2日涨停
+    # - 若起点次日直接连板（如三星新材一气呵成3连板），起点自身即连板第1板/启动第1日；
+    # - 若起点后断板休整再连板（如东方海洋试盘后二波连板），起点单板长度=1自动跳过，仍取后续连板。
+    if origin_idx >= window_end:
         sig = PatternSignal(
             origin_idx=origin_idx,
             origin_date=origin_date,
@@ -151,6 +151,9 @@ def _evaluate_single_wave(
             reasons=[f"刚出现合规起点({origin_date}，量比{origin_vr:.2f}x)，等待周期内连板启动"],
         )
         return ("WATCH", sig, None, window_end + 1)
+
+    search_start = origin_idx
+    search_end = min(window_end, origin_idx + params.cycle_days * params.max_cycles)
 
     # Also allow the consecutive run that started inside the 2 cycles to extend past search_end
     runs = _find_consecutive_runs(df["is_limit_up"], search_start, window_end)
@@ -178,7 +181,7 @@ def _evaluate_single_wave(
     # Pick the strongest / primary consecutive limit-up run
     run_start, run_end = max(valid_runs, key=lambda r: (r[1] - r[0], -r[0]))
     consec_count = run_end - run_start + 1
-    cycle_num = ((run_start - origin_idx - 1) // params.cycle_days) + 1
+    cycle_num = (max(0, run_start - origin_idx - 1) // params.cycle_days) + 1
 
     # Filter out pure one-word boards (明牌消息一字板，如新华传媒)
     if params.exclude_pure_one_word_boards:

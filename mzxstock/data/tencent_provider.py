@@ -1645,6 +1645,99 @@ class TencentProvider:
                 pass
         return payload
 
+    def get_recent_consecutive_leaders(
+        self,
+        window_days: int = 10,
+        min_consec: int = 2,
+        limit: int = 45,
+    ) -> list[HotStockInfo]:
+        """
+        Collect full-market non-ST/non-BJ stocks that achieved >= `min_consec` consecutive
+        sealed limit-ups within the last `window_days` trading days (from THS daily limit-up pools).
+        Ensures off-hot-list consecutive leaders (e.g. 三星新材) are never missed by the B-point scanner.
+        """
+        cache_key = f"consec_leaders_v1_{window_days}_{min_consec}_{limit}"
+        cached = self._read_cache(cache_key)
+        if isinstance(cached, list) and cached:
+            if not hasattr(self, "_consec_reason_map"):
+                self._consec_reason_map = {}
+            for item in cached:
+                if item.get("symbol") and item.get("note"):
+                    self._consec_reason_map[item["symbol"]] = str(item["note"])
+            return [HotStockInfo(**item) for item in cached[:limit]]
+
+        dates = self.get_recent_trading_dates(window_days)
+        if not dates:
+            return []
+
+        def _load_one(d8: str) -> dict:
+            try:
+                return self.get_ths_daily_limit_pools(d8)
+            except Exception:
+                return {"date": d8, "limit_up": []}
+
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            day_pools = list(ex.map(_load_one, dates))
+
+        lu_indices: dict[str, set[int]] = {}
+        names: dict[str, str] = {}
+        reasons: dict[str, str] = {}
+        for idx, dp in enumerate(day_pools):
+            for it in dp.get("limit_up") or []:
+                if it.get("is_new"):
+                    continue
+                sym = str(it.get("symbol") or "").strip()
+                nm = str(it.get("name") or "").strip()
+                if not sym or "ST" in nm.upper() or sym.startswith(("8", "4", "92")):
+                    continue
+                lu_indices.setdefault(sym, set()).add(idx)
+                if nm:
+                    names[sym] = nm
+                if it.get("reason"):
+                    reasons[sym] = str(it["reason"])
+
+        if not hasattr(self, "_consec_reason_map"):
+            self._consec_reason_map: dict[str, str] = {}
+        self._consec_reason_map.update(reasons)
+
+        n_days = len(dates)
+        scored: list[tuple[int, int, int, str]] = []
+        for sym, idx_set in lu_indices.items():
+            seq = sorted(idx_set)
+            max_run = cur = 1
+            best_end = seq[-1]
+            for i in range(1, len(seq)):
+                if seq[i] == seq[i - 1] + 1:
+                    cur += 1
+                    if cur >= max_run:
+                        max_run = cur
+                        best_end = seq[i]
+                else:
+                    cur = 1
+            if max_run >= min_consec:
+                # Prioritize >=3-board leaders or 2-board leaders still within active 7-day B-point window
+                in_active_win = 1 if (max_run >= 3 or best_end >= n_days - 6) else 0
+                scored.append((in_active_win, max_run, best_end, sym))
+
+        scored.sort(reverse=True)
+        out: list[HotStockInfo] = []
+        for _, max_run, _, sym in scored[:limit]:
+            out.append(
+                HotStockInfo(
+                    symbol=sym,
+                    name=names.get(sym, sym),
+                    sector=f"连板龙池·{max_run}连板",
+                    hot_rank=0,
+                    note=reasons.get(sym, ""),
+                )
+            )
+        if out:
+            self._write_cache(cache_key, [x.__dict__ for x in out])
+        return out
+
+    def get_consec_leader_reason_map(self) -> dict[str, str]:
+        return dict(getattr(self, "_consec_reason_map", {}))
+
     @staticmethod
     def _compute_intraday_turnover_progress(
         trade_date: str, now_cst: Optional[datetime] = None
@@ -2222,9 +2315,17 @@ class TencentProvider:
             except Exception:
                 pass
 
-            # 3. Warm hot pool quotes in 1 single batch request, then K-lines / intraday / F10
+            # 3. Warm hot pool + recent consecutive-board leaders quotes & K-lines
             hot = self.get_hot_stocks(top_n=top_n)
+            seen_syms = {s.symbol for s in hot}
             syms = [s.symbol for s in hot]
+            try:
+                for ld in self.get_recent_consecutive_leaders(window_days=10, min_consec=2, limit=40):
+                    if ld.symbol not in seen_syms:
+                        seen_syms.add(ld.symbol)
+                        syms.append(ld.symbol)
+            except Exception:
+                pass
             try:
                 self.get_realtime_quotes_batch(syms)
             except Exception:
