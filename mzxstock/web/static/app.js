@@ -214,7 +214,13 @@ async function loadBPointArchive() {
   }
 }
 
-async function runScan() {
+let scanInFlight = false;
+let liveTickInFlight = false;
+let lastLiveTickMs = 0;
+let lastIntradayRefreshMs = 0;
+
+async function runScan(forceLive = false) {
+  scanInFlight = true;
   $("scan-tbody").innerHTML = `<tr><td colspan="8" class="empty-cell">正在扫描人气标的...</td></tr>`;
   try {
     const res = await fetch("/api/scan", {
@@ -223,12 +229,14 @@ async function runScan() {
       body: JSON.stringify({
         source: state.source,
         strategy: readStrategyParams(),
+        force_live: Boolean(forceLive),
       }),
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
     showNotice(data.notice);
     state.scanItems = data.items || [];
+    lastLiveTickMs = Date.now();
     $("kpi-buy").textContent = data.counts?.BUY_SIGNAL ?? 0;
     $("kpi-strong").textContent = data.counts?.STRONG_CANDIDATE ?? 0;
     $("kpi-cand").textContent = data.counts?.CANDIDATE ?? 0;
@@ -255,6 +263,8 @@ async function runScan() {
   } catch (err) {
     showNotice(`扫描失败：${err.message}`);
     $("scan-tbody").innerHTML = `<tr><td colspan="8" class="empty-cell">扫描出错，请重试</td></tr>`;
+  } finally {
+    scanInFlight = false;
   }
 }
 
@@ -497,12 +507,36 @@ function renderSingleAnomalyStrip(anom) {
 const detailCache = new Map();
 let detailRequestSeq = 0;
 
+function getNowCstParts() {
+  const d = new Date(Date.now() + 8 * 3600 * 1000);
+  const hhmm = d.getUTCHours() * 100 + d.getUTCMinutes();
+  const ymd = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}-${String(d.getUTCDate()).padStart(2, "0")}`;
+  return {
+    ymd,
+    weekday: d.getUTCDay(), // 0=Sun..6=Sat
+    hour: d.getUTCHours(),
+    minute: d.getUTCMinutes(),
+    second: d.getUTCSeconds(),
+    hhmm,
+  };
+}
+
+function isActiveTradingSessionCst() {
+  const p = getNowCstParts();
+  if (p.weekday < 1 || p.weekday > 5) return false;
+  return (p.hhmm >= 915 && p.hhmm <= 1133) || (p.hhmm >= 1258 && p.hhmm <= 1506);
+}
+
 function getClientCacheSlot() {
-  const now = new Date();
-  const ymd = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
-  // Bucket by 10-minute intervals so client cache aligns with 10-min server pre-warming
-  const slot = Math.floor((now.getHours() * 60 + now.getMinutes()) / 10);
-  return `${ymd}_${slot}`;
+  const p = getNowCstParts();
+  if (isActiveTradingSessionCst()) {
+    // 15-second client cache slot during live trading so switching stocks never shows 10-min stale %
+    const secSlot = Math.floor((p.hour * 3600 + p.minute * 60 + p.second) / 15);
+    return `${p.ymd}_live_${secSlot}`;
+  }
+  // Outside active trading (lunch break / post-close / weekend): 10-min slot for 0ms instant open
+  const slot = Math.floor((p.hour * 60 + p.minute) / 10);
+  return `${p.ymd}_${slot}`;
 }
 
 function renderStockBPointHistory(payload) {
@@ -571,25 +605,34 @@ function renderStockBPointHistory(payload) {
   });
 }
 
+function formatDetailMetaHtml(analysis, bpTotal, { fromClientCache = false, liveTime = "" } = {}) {
+  const bpBadge =
+    bpTotal >= 2
+      ? ` <span class="b-count-tag">累计${bpTotal}次B点</span>`
+      : bpTotal === 1 && analysis.status !== "BUY_SIGNAL" && analysis.status !== "EXPIRED_BUY"
+      ? ` <span class="b-count-tag">留存1次历史B点</span>`
+      : "";
+  const liveBadge = liveTime
+    ? ` <span class="live-tick-tag" title="参照证券交易软件：历史日K锁定本地，盘中实时快照合成今日日K"><i class="live-tick-dot"></i>实时 ${escHtml(liveTime)}</span>`
+    : fromClientCache
+    ? ' <span class="badge badge-watch" title="命中浏览器端上缓存，0ms秒开">端上秒开</span>'
+    : "";
+  return `${escHtml(analysis.sector || "A股")} · 最新 <strong class="mono">${analysis.latest_close.toFixed(2)}</strong> (${fmtPct(analysis.latest_pct_chg)}) · ${badgeForStatus(analysis.status, analysis.status_label)}${bpBadge}${liveBadge}`;
+}
+
 function renderStockDetailPayload(payload, fromClientCache = false) {
   state.detailPayload = payload;
   state.hoverIdx = -1;
   state.clickedBarDate = null;
   state.histIntraday = null;
+  lastIntradayRefreshMs = Date.now();
   if (payload.notice) showNotice(payload.notice);
 
   const a = payload.analysis;
   const bpTotal = (payload.b_point_history || a.all_b_points || []).length;
-  const bpBadge =
-    bpTotal >= 2
-      ? ` <span class="b-count-tag">累计${bpTotal}次B点</span>`
-      : bpTotal === 1 && a.status !== "BUY_SIGNAL" && a.status !== "EXPIRED_BUY"
-      ? ` <span class="b-count-tag">留存1次历史B点</span>`
-      : "";
   $("detail-title").textContent = `${a.name} (${a.symbol})`;
-  const cacheTag = fromClientCache ? ' <span class="badge badge-watch" title="命中浏览器端上缓存，0ms秒开">端上秒开</span>' : "";
-  $("detail-meta").innerHTML =
-    `${escHtml(a.sector || "A股")} · 最新 ${a.latest_close.toFixed(2)} (${fmtPct(a.latest_pct_chg)}) · ${badgeForStatus(a.status, a.status_label)}${bpBadge}${cacheTag}`;
+  const liveTime = !fromClientCache && payload.market_active && payload.updated_at ? payload.updated_at : "";
+  $("detail-meta").innerHTML = formatDetailMetaHtml(a, bpTotal, { fromClientCache, liveTime });
 
   renderProfileStrip(payload.profile, a.name);
   renderSingleAnomalyStrip(payload.anomaly);
@@ -943,12 +986,14 @@ function renderKlineChart() {
   }
 
   // Annotations: Primary / Current wave 起点 & B点 Arrows
-  if (sig && sig.origin_idx !== null) {
-    const oi = sig.origin_idx - offset;
+  if (sig && (sig.origin_idx !== null || sig.origin_date)) {
+    const oi = resolveVisIdx(sig.origin_idx, sig.origin_date);
     if (oi >= 0 && oi < bars.length) {
       const ox = xAt(oi);
       const oy = yPrice(bars[oi].high);
-      const isDirectLaunch = sig.origin_idx === sig.launch_start_idx;
+      const isDirectLaunch =
+        (sig.origin_idx !== null && sig.origin_idx === sig.launch_start_idx) ||
+        (sig.origin_date && sig.origin_date === sig.launch_start_date);
       const fromX = isDirectLaunch ? Math.max(26, ox - 22) : Math.min(w - 30, ox + 24);
       const fromY = isDirectLaunch ? Math.max(16, oy - 40) : Math.max(16, oy - 36);
       drawArrow(ctx, fromX, fromY, ox, oy - (isDirectLaunch ? 14 : 4), "#38bdf8", "起点");
@@ -958,8 +1003,8 @@ function renderKlineChart() {
     }
   }
 
-  if (sig && sig.buy_idx !== null) {
-    const bi = sig.buy_idx - offset;
+  if (sig && (sig.buy_idx !== null || sig.buy_date)) {
+    const bi = resolveVisIdx(sig.buy_idx, sig.buy_date);
     if (bi >= 0 && bi < bars.length) {
       const bx = xAt(bi);
       const by = yPrice(bars[bi].high);
@@ -1386,6 +1431,9 @@ function initEvents() {
       } else if (tab === "screener") {
         renderKlineChart();
         renderIntradayChart();
+        if (isActiveTradingSessionCst() && Date.now() - lastLiveTickMs > 5000) {
+          runLiveQuoteTick();
+        }
       } else if (tab === "trainer") {
         const frame = $("trainer-iframe");
         if (frame) {
@@ -1418,7 +1466,7 @@ function initEvents() {
       btn.classList.add("active");
       state.source = btn.dataset.source;
       state.lastBacktest = null;
-      runScan();
+      runScan(true);
     });
   });
 
@@ -1454,7 +1502,8 @@ function initEvents() {
         if (e.key === "Enter") {
           e.preventDefault();
           numEl.blur();
-          runScan();
+          detailCache.clear();
+          runScan(true);
         }
       });
     }
@@ -1488,12 +1537,12 @@ function initEvents() {
     if ($("p-custom_keywords")) $("p-custom_keywords").value = "";
     syncParamLabels(true);
     detailCache.clear();
-    runScan();
+    runScan(true);
   });
 
   $("btn-apply-scan").addEventListener("click", () => {
     detailCache.clear();
-    runScan();
+    runScan(true);
     if ($("panel-backtest").classList.contains("active")) {
       runBacktest(false);
     }
@@ -1708,8 +1757,279 @@ async function refreshCacheStatus() {
   } catch (_) {}
 }
 
+/* ============================================================
+   BROKER-STYLE INTRADAY LIVE QUOTE & DAILY K-LINE SYNTHESIS
+   (历史K线锁在本地不动 + 8秒实时快照原地合成今日日K与左侧列表 + 30秒分时静默补点)
+   ============================================================ */
+const LIVE_TICK_INTERVAL_MS = 8000;
+const LIVE_INTRADAY_INTERVAL_MS = 30000;
+
+function flashQuoteCell(td, delta) {
+  if (!td || !delta) return;
+  const cls = delta > 0 ? "quote-flash-up" : "quote-flash-down";
+  td.classList.remove("quote-flash-up", "quote-flash-down");
+  void td.offsetWidth;
+  td.classList.add(cls);
+  setTimeout(() => td.classList.remove(cls), 680);
+}
+
+function applyLiveTickToScanTable(tickItems, counts) {
+  if (!Array.isArray(tickItems) || !tickItems.length) return;
+  const tickMap = new Map(tickItems.map((t) => [t.symbol, t]));
+  const deltaMap = new Map();
+
+  for (const item of state.scanItems) {
+    const t = tickMap.get(item.symbol);
+    if (!t) continue;
+    const oldPct = Number(item.latest_pct_chg ?? 0);
+    const newPct = Number(t.latest_pct_chg ?? oldPct);
+    if (Number.isFinite(oldPct) && Number.isFinite(newPct) && Math.abs(newPct - oldPct) >= 0.005) {
+      deltaMap.set(item.symbol, newPct - oldPct);
+    }
+    if (t.latest_date) item.latest_date = t.latest_date;
+    if (t.latest_close !== undefined) item.latest_close = t.latest_close;
+    if (t.latest_pct_chg !== undefined) item.latest_pct_chg = t.latest_pct_chg;
+    if (t.status) item.status = t.status;
+    if (t.status_label) item.status_label = t.status_label;
+    if (t.summary !== undefined) item.summary = t.summary;
+    if ("signal" in t) item.signal = t.signal;
+    if (Array.isArray(t.all_b_points)) item.all_b_points = t.all_b_points;
+  }
+
+  if (counts) {
+    $("kpi-buy").textContent = counts.BUY_SIGNAL ?? 0;
+    $("kpi-strong").textContent = counts.STRONG_CANDIDATE ?? 0;
+    $("kpi-cand").textContent = counts.CANDIDATE ?? 0;
+    $("kpi-filtered").textContent = counts.FILTERED ?? 0;
+  }
+
+  if (state.statusFilter === "B_ARCHIVE") return;
+  const tbody = $("scan-tbody");
+  if (!tbody) return;
+
+  // In-place DOM cell update: never reorders rows or jumps scroll while user is reading/hovering
+  const itemBySym = new Map(state.scanItems.map((x) => [x.symbol, x]));
+  tbody.querySelectorAll("tr[data-symbol]").forEach((tr) => {
+    const sym = tr.dataset.symbol;
+    const item = itemBySym.get(sym);
+    if (!item || tr.children.length < 8) return;
+    const sig = item.signal;
+    const tds = tr.children;
+
+    const statusHtml = badgeForStatus(item.status, item.status_label);
+    if (tds[2].innerHTML !== statusHtml) tds[2].innerHTML = statusHtml;
+
+    const consecTxt = sig && sig.consecutive_limit_ups ? `${sig.consecutive_limit_ups}板` : "-";
+    if (tds[3].textContent !== consecTxt) tds[3].textContent = consecTxt;
+
+    const bdayTxt = sig && sig.buy_day_num ? `第${sig.buy_day_num}日` : "-";
+    if (tds[4].textContent !== bdayTxt) tds[4].textContent = bdayTxt;
+    tds[4].className = sig && sig.buy_day_num ? "text-amber" : "muted";
+
+    const scoreTxt = sig && sig.score ? sig.score.toFixed(1) : "-";
+    if (tds[5].textContent !== scoreTxt) tds[5].textContent = scoreTxt;
+
+    const posTxt = sig ? String(sig.suggested_position || "-") : "-";
+    if (tds[6].textContent !== posTxt) tds[6].textContent = posTxt;
+
+    const pctHtml = fmtPct(item.latest_pct_chg);
+    if (tds[7].innerHTML !== pctHtml) {
+      tds[7].innerHTML = pctHtml;
+    }
+    if (item.latest_close > 0) {
+      tds[7].title = `现价 ${Number(item.latest_close).toFixed(2)}`;
+    }
+    if (deltaMap.has(sym)) {
+      flashQuoteCell(tds[7], deltaMap.get(sym));
+    }
+  });
+}
+
+function applyLiveTickToSelectedStock(sel, updatedAt) {
+  const payload = state.detailPayload;
+  if (!sel || !payload || payload.analysis?.symbol !== sel.symbol) return;
+
+  // 1. Synthesize / update today's live candle on the cached historical daily K-line bars
+  const bars = payload.bars || [];
+  if (bars.length && sel.last_bar) {
+    const lastIdx = bars.length - 1;
+    const prevLast = bars[lastIdx];
+    if (prevLast.date === sel.last_bar.date) {
+      bars[lastIdx] = { ...prevLast, ...sel.last_bar, idx: prevLast.idx };
+    } else if (sel.last_bar.date > prevLast.date) {
+      bars.push({ ...sel.last_bar });
+      if (sel.bar_count && bars.length > sel.bar_count) {
+        bars.splice(0, bars.length - sel.bar_count);
+      }
+      bars.forEach((b, i) => {
+        b.idx = i;
+      });
+    }
+  }
+
+  // 2. Sync live strategy analysis, 3-tier anomaly gaps, B-point archive, and profile live turnover/mcap
+  const prevBpList = payload.b_point_history || payload.analysis?.all_b_points || [];
+  const nextBpList = sel.b_point_history || sel.analysis?.all_b_points || prevBpList;
+  const bpChanged =
+    prevBpList.length !== nextBpList.length ||
+    (prevBpList[0]?.buy_date || "") !== (nextBpList[0]?.buy_date || "") ||
+    (payload.analysis?.signal?.buy_date || "") !== (sel.analysis?.signal?.buy_date || "");
+
+  if (sel.analysis) payload.analysis = sel.analysis;
+  if (sel.b_point_history) payload.b_point_history = sel.b_point_history;
+  if (sel.anomaly) {
+    payload.anomaly = sel.anomaly;
+    renderSingleAnomalyStrip(sel.anomaly);
+  }
+  if (sel.quote && payload.profile) {
+    let profDirty = false;
+    if (sel.quote.turnover_rate > 0 && payload.profile.turnover_rate !== sel.quote.turnover_rate) {
+      payload.profile.turnover_rate = sel.quote.turnover_rate;
+      profDirty = true;
+    }
+    if (sel.quote.float_mcap > 0 && payload.profile.float_mcap !== sel.quote.float_mcap) {
+      payload.profile.float_mcap = sel.quote.float_mcap;
+      profDirty = true;
+    }
+    if (sel.quote.total_mcap > 0) {
+      payload.profile.total_mcap = sel.quote.total_mcap;
+    }
+    if (profDirty) {
+      renderProfileStrip(payload.profile, payload.analysis?.name || "");
+    }
+  }
+
+  const a = payload.analysis;
+  const liveClock = sel.quote?.time || updatedAt || "";
+  $("detail-meta").innerHTML = formatDetailMetaHtml(a, nextBpList.length, {
+    fromClientCache: false,
+    liveTime: liveClock,
+  });
+
+  const reasons = a.signal?.reasons?.length
+    ? a.signal.reasons
+    : [a.summary || "暂未触发龙头首阴形态"];
+  $("signal-reasons").innerHTML = reasons.map((r) => `<li>${escHtml(r)}</li>`).join("");
+
+  if (bpChanged) {
+    renderStockBPointHistory(payload);
+  }
+
+  // 3. Redraw K-line Canvas in-place (<1ms, zero flicker, preserves active hover crosshair!)
+  if (bars.length) {
+    const { bars: visBars } = getVisibleKlineWindow(bars);
+    if (state.hoverIdx < 0 || state.hoverIdx === visBars.length - 1) {
+      $("kline-hud").innerHTML = formatHudBar(bars[bars.length - 1]);
+    }
+    renderKlineChart();
+  }
+
+  // 4. Update today's intraday curve without ever interrupting historical intraday inspection
+  if (!state.histIntraday) {
+    if (sel.intraday?.ticks?.length) {
+      payload.intraday = sel.intraday;
+      lastIntradayRefreshMs = Date.now();
+      renderIntradayChart();
+    } else if (sel.quote?.close > 0 && payload.intraday?.ticks?.length) {
+      const intra = payload.intraday;
+      if (!sel.quote.date || !intra.date || sel.quote.date === intra.date) {
+        const pre = Number(intra.prev_close || sel.quote.prev_close || 0);
+        const lastTick = intra.ticks[intra.ticks.length - 1];
+        const qMin = sel.quote.time ? sel.quote.time.slice(0, 5) : "";
+        const livePct = pre > 0 ? Number((((sel.quote.close - pre) / pre) * 100).toFixed(2)) : lastTick.pct_chg;
+        if (qMin && qMin > lastTick.time && ((qMin >= "09:30" && qMin <= "11:30") || (qMin >= "13:00" && qMin <= "15:00"))) {
+          intra.ticks.push({
+            time: qMin,
+            price: sel.quote.close,
+            avg_price: lastTick.avg_price || sel.quote.close,
+            volume: 0,
+            pct_chg: livePct,
+          });
+        } else {
+          lastTick.price = sel.quote.close;
+          lastTick.pct_chg = livePct;
+        }
+        renderIntradayChart();
+      }
+    }
+  }
+
+  // Keep current client cache slot warm with the fresh payload
+  const cacheKey = `${state.source}|${sel.symbol}|${JSON.stringify(readStrategyParams())}|${getClientCacheSlot()}`;
+  detailCache.set(cacheKey, payload);
+}
+
+async function runLiveQuoteTick() {
+  if (liveTickInFlight || scanInFlight) return;
+  if (state.source !== "live") return;
+  if (document.hidden) return;
+  if (!$("panel-screener")?.classList.contains("active")) return;
+  if (!state.scanItems.length && !state.selectedSymbol) return;
+
+  liveTickInFlight = true;
+  try {
+    const needIntraday =
+      Boolean(state.selectedSymbol) &&
+      !state.histIntraday &&
+      Date.now() - lastIntradayRefreshMs >= LIVE_INTRADAY_INTERVAL_MS;
+
+    const selAnalysis = state.detailPayload?.analysis;
+    const reqBody = {
+      source: "live",
+      items: state.scanItems.map((it) => ({
+        symbol: it.symbol,
+        name: it.name || "",
+        sector: it.sector || "",
+        hot_rank: it.hot_rank ?? null,
+      })),
+      selected_symbol: state.selectedSymbol || null,
+      selected_name: selAnalysis?.symbol === state.selectedSymbol ? selAnalysis?.name || "" : "",
+      selected_sector: selAnalysis?.symbol === state.selectedSymbol ? selAnalysis?.sector || "" : "",
+      selected_hot_rank: selAnalysis?.symbol === state.selectedSymbol ? selAnalysis?.hot_rank ?? null : null,
+      include_intraday: needIntraday,
+      strategy: readStrategyParams(),
+    };
+
+    const res = await fetch("/api/quotes/tick", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(reqBody),
+    });
+    if (!res.ok) return;
+    const data = await res.json();
+    lastLiveTickMs = Date.now();
+
+    if (typeof data.b_point_archive_count === "number") {
+      updateArchivePillCount(data.b_point_archive_count);
+    }
+    applyLiveTickToScanTable(data.items, data.counts);
+    if (data.selected) {
+      applyLiveTickToSelectedStock(data.selected, data.updated_at);
+    }
+  } catch (_) {
+    // Silent retry on next 8s tick
+  } finally {
+    liveTickInFlight = false;
+  }
+}
+
+function initLiveQuoteTicker() {
+  setInterval(() => {
+    if (isActiveTradingSessionCst()) {
+      runLiveQuoteTick();
+    }
+  }, LIVE_TICK_INTERVAL_MS);
+
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && isActiveTradingSessionCst() && Date.now() - lastLiveTickMs > 5000) {
+      runLiveQuoteTick();
+    }
+  });
+}
+
 syncParamLabels();
 initEvents();
 runScan();
+initLiveQuoteTicker();
 refreshCacheStatus();
 setInterval(refreshCacheStatus, 60000);

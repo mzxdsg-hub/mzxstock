@@ -179,6 +179,7 @@ async def security_middleware(request: Request, call_next):
         "/api/v2/intraday/state",
         "/api/trainer/universe.js",
         "/api/news/feed",
+        "/api/quotes/tick",
     }
     if path.startswith("/api/") and path not in _rate_exempt and not path.endswith("/mini"):
         base_limit = int(os.getenv("MZXSTOCK_RATE_LIMIT_PER_MIN", "240"))
@@ -209,6 +210,25 @@ async def security_middleware(request: Request, call_next):
 class ScanRequest(BaseModel):
     source: Literal["sample", "live"] = "sample"
     strategy: StrategyParams = Field(default_factory=StrategyParams)
+    force_live: bool = False
+
+
+class QuoteTickItem(BaseModel):
+    symbol: str
+    name: str = ""
+    sector: str = ""
+    hot_rank: Optional[int] = None
+
+
+class QuoteTickRequest(BaseModel):
+    source: Literal["sample", "live"] = "live"
+    items: list[QuoteTickItem] = Field(default_factory=list)
+    selected_symbol: Optional[str] = None
+    selected_name: str = ""
+    selected_sector: str = ""
+    selected_hot_rank: Optional[int] = None
+    include_intraday: bool = False
+    strategy: StrategyParams = Field(default_factory=StrategyParams)
 
 
 class StockDetailRequest(BaseModel):
@@ -226,7 +246,7 @@ class BacktestRequest(BaseModel):
     include_grid: bool = False
 
 
-def _load_dataset_pool(source: Literal["sample", "live"], top_n: int):
+def _load_dataset_pool(source: Literal["sample", "live"], top_n: int, force_live: bool = False):
     """Load (symbol, name, sector, hot_rank, df) list merging THS Hot Top N + recent >=2-board leaders."""
     notice: Optional[str] = None
     actual_source = source
@@ -249,7 +269,9 @@ def _load_dataset_pool(source: Literal["sample", "live"], top_n: int):
                     except Exception:
                         pass
                     try:
-                        _tencent_provider.get_realtime_quotes_batch([s.symbol for s in hot])
+                        _tencent_provider.get_realtime_quotes_batch(
+                            [s.symbol for s in hot], bypass_cache=force_live
+                        )
                     except Exception:
                         pass
                 pool = []
@@ -301,7 +323,9 @@ def api_cache_status():
 
 @app.post("/api/scan")
 def api_scan(req: ScanRequest):
-    pool, actual_source, notice = _load_dataset_pool(req.source, req.strategy.hot_rank_top_n)
+    pool, actual_source, notice = _load_dataset_pool(
+        req.source, req.strategy.hot_rank_top_n, force_live=req.force_live
+    )
     ths_meta = _tencent_provider.get_ths_hot_meta_map() if actual_source == "live" else {}
     consec_reasons = _tencent_provider.get_consec_leader_reason_map() if actual_source == "live" else {}
     items = []
@@ -375,6 +399,8 @@ def api_scan(req: ScanRequest):
         "hot_source": hot_source,
         "requested_source": req.source,
         "notice": notice,
+        "updated_at": time.strftime("%H:%M:%S"),
+        "market_active": _tencent_provider._is_active_trading_session(),
         "total": len(items),
         "counts": counts,
         "b_point_archive_count": archive_summary["total"],
@@ -528,33 +554,11 @@ def api_stock_detail(symbol: str, req: StockDetailRequest):
 
     bars = []
     date_to_idx: dict[str, int] = {}
+    has_tr = "turnover_rate" in enriched.columns
     for idx, row in enriched.iterrows():
-        tr = float(row["turnover_rate"]) if "turnover_rate" in enriched.columns and row["turnover_rate"] == row["turnover_rate"] else 0.0
         d_str = str(row["date"])[:10]
         date_to_idx[d_str] = int(idx)
-        bars.append(
-            {
-                "idx": int(idx),
-                "date": str(row["date"]),
-                "open": round(float(row["open"]), 2),
-                "high": round(float(row["high"]), 2),
-                "low": round(float(row["low"]), 2),
-                "close": round(float(row["close"]), 2),
-                "volume": int(row["volume"]),
-                "pct_chg": round(float(row["pct_chg"]), 2),
-                "amplitude_pct": round(float(row["amplitude_pct"]), 2),
-                "vol_ratio": round(float(row["vol_ratio"]), 2),
-                "turnover_rate": round(tr, 2),
-                "ma5": round(float(row["ma5"]), 2),
-                "ma10": round(float(row["ma10"]), 2),
-                "ma20": round(float(row["ma20"]), 2),
-                "vol_ma5": round(float(row["vol_ma5"]), 1),
-                "vol_ma10": round(float(row["vol_ma10"]), 1),
-                "is_limit_up": bool(row["is_limit_up"]),
-                "is_t_board": bool(row["is_t_board"]),
-                "is_one_word": bool(row["is_one_word"]),
-            }
-        )
+        bars.append(_serialize_enriched_bar(int(idx), row, has_tr))
 
     # Merge live-computed all_b_points with SQLite permanent archive (so older >120d B-points never disappear!)
     merged_bp: dict[str, dict] = {}
@@ -577,12 +581,245 @@ def api_stock_detail(symbol: str, req: StockDetailRequest):
     return {
         "source": actual_source,
         "notice": notice,
+        "updated_at": time.strftime("%H:%M:%S"),
+        "market_active": _tencent_provider._is_active_trading_session(),
         "analysis": analysis.model_dump(),
         "b_point_history": b_point_history,
         "profile": profile,
         "anomaly": anomaly.model_dump(),
         "bars": bars,
         "intraday": intraday,
+    }
+
+
+def _serialize_enriched_bar(idx: int, row, has_tr: bool = True) -> dict:
+    tr = float(row["turnover_rate"]) if has_tr and row["turnover_rate"] == row["turnover_rate"] else 0.0
+    return {
+        "idx": int(idx),
+        "date": str(row["date"]),
+        "open": round(float(row["open"]), 2),
+        "high": round(float(row["high"]), 2),
+        "low": round(float(row["low"]), 2),
+        "close": round(float(row["close"]), 2),
+        "volume": int(row["volume"]),
+        "pct_chg": round(float(row["pct_chg"]), 2),
+        "amplitude_pct": round(float(row["amplitude_pct"]), 2),
+        "vol_ratio": round(float(row["vol_ratio"]), 2),
+        "turnover_rate": round(tr, 2),
+        "ma5": round(float(row["ma5"]), 2),
+        "ma10": round(float(row["ma10"]), 2),
+        "ma20": round(float(row["ma20"]), 2),
+        "vol_ma5": round(float(row["vol_ma5"]), 1),
+        "vol_ma10": round(float(row["vol_ma10"]), 1),
+        "is_limit_up": bool(row["is_limit_up"]),
+        "is_t_board": bool(row["is_t_board"]),
+        "is_one_word": bool(row["is_one_word"]),
+    }
+
+
+@app.post("/api/quotes/tick")
+def api_quotes_tick(req: QuoteTickRequest):
+    """
+    Broker-style lightweight intraday tick:
+    - Fetches 5s-shared batch quotes via qt.gtimg.cn (1 HTTP req per 40 stocks, 0 THS history requests)
+    - Overlays live quote onto local cached/SQLite historical bars to recompute today's daily K-line bar & B-point status
+    - Optionally refreshes 30s-cached 1-minute intraday curve for selected_symbol
+    """
+    import pandas as pd
+
+    capped_items = req.items[:120]
+    sel_code = (req.selected_symbol or "").strip()
+    if sel_code and not SYMBOL_RE.fullmatch(sel_code):
+        sel_code = ""
+
+    all_syms: list[str] = []
+    seen_syms: set[str] = set()
+    for it in capped_items:
+        c = it.symbol.strip()
+        if SYMBOL_RE.fullmatch(c) and c not in seen_syms:
+            seen_syms.add(c)
+            all_syms.append(c)
+    if sel_code and sel_code not in seen_syms:
+        seen_syms.add(sel_code)
+        all_syms.append(sel_code)
+
+    quotes_map: dict[str, dict] = {}
+    if req.source == "live" and all_syms:
+        try:
+            quotes_map = _tencent_provider.get_realtime_quotes_batch(all_syms)
+        except Exception:
+            quotes_map = {}
+
+    counts = {
+        "BUY_SIGNAL": 0,
+        "STRONG_CANDIDATE": 0,
+        "CANDIDATE": 0,
+        "EXPIRED_BUY": 0,
+        "FILTERED": 0,
+        "WATCH": 0,
+    }
+    tick_rows: list[dict] = []
+    to_archive: list[dict] = []
+    item_meta_map: dict[str, QuoteTickItem] = {}
+
+    for it in capped_items:
+        code = it.symbol.strip()
+        if not SYMBOL_RE.fullmatch(code):
+            continue
+        item_meta_map[code] = it
+        snap = quotes_map.get(code)
+        if req.source == "sample":
+            try:
+                df = _sample_provider.get_kline(code)
+            except Exception:
+                df = pd.DataFrame()
+        else:
+            df = _tencent_provider.get_local_kline_with_quote(code, days=90, snap=snap)
+
+        if not df.empty and len(df) >= 3:
+            name = it.name or (snap.get("name") if snap else "") or code
+            res, _ = analyze_stock(
+                df,
+                symbol=code,
+                name=name,
+                params=req.strategy,
+                sector=it.sector,
+                hot_rank=it.hot_rank,
+            )
+            counts[res.status] = counts.get(res.status, 0) + 1
+            if res.all_b_points:
+                to_archive.extend(res.all_b_points)
+            tick_rows.append(
+                {
+                    "symbol": code,
+                    "latest_date": res.latest_date,
+                    "latest_close": res.latest_close,
+                    "latest_pct_chg": res.latest_pct_chg,
+                    "status": res.status,
+                    "status_label": res.status_label,
+                    "summary": res.summary,
+                    "signal": res.signal.model_dump() if res.signal else None,
+                    "all_b_points": res.all_b_points,
+                }
+            )
+        elif snap:
+            tick_rows.append(
+                {
+                    "symbol": code,
+                    "latest_date": snap.get("date", ""),
+                    "latest_close": snap.get("close", 0.0),
+                    "latest_pct_chg": snap.get("pct_chg", 0.0),
+                }
+            )
+
+    selected_payload: Optional[dict] = None
+    if sel_code:
+        sel_snap = quotes_map.get(sel_code)
+        sel_meta = item_meta_map.get(sel_code)
+        sel_name = (
+            req.selected_name
+            or (sel_meta.name if sel_meta else "")
+            or (sel_snap.get("name") if sel_snap else "")
+            or sel_code
+        )
+        sel_sector = req.selected_sector or (sel_meta.sector if sel_meta else "") or "A股实时"
+        sel_rank = req.selected_hot_rank if req.selected_hot_rank is not None else (sel_meta.hot_rank if sel_meta else None)
+
+        if req.source == "sample":
+            try:
+                sel_df = _sample_provider.get_kline(sel_code)
+            except Exception:
+                sel_df = pd.DataFrame()
+        else:
+            sel_df = _tencent_provider.get_local_kline_with_quote(sel_code, days=120, snap=sel_snap)
+            if sel_df.empty:
+                try:
+                    sel_df = _tencent_provider.get_kline(sel_code, days=120)
+                except Exception:
+                    sel_df = pd.DataFrame()
+
+        if not sel_df.empty and len(sel_df) >= 3:
+            sel_analysis, sel_enriched = analyze_stock(
+                sel_df,
+                symbol=sel_code,
+                name=sel_name,
+                params=req.strategy,
+                sector=sel_sector,
+                hot_rank=sel_rank,
+            )
+            if sel_analysis.all_b_points:
+                to_archive.extend(sel_analysis.all_b_points)
+
+            has_tr = "turnover_rate" in sel_enriched.columns
+            last_idx = int(sel_enriched.index[-1])
+            last_bar = _serialize_enriched_bar(last_idx, sel_enriched.iloc[-1], has_tr)
+
+            date_to_idx = {str(r["date"])[:10]: int(i) for i, r in sel_enriched.iterrows()}
+            merged_bp: dict[str, dict] = {}
+            for archived in _accumulator_store.list_b_point_history(source=req.source, symbol=sel_code, limit=100):
+                bd = archived["buy_date"]
+                merged_bp[bd] = {
+                    **archived,
+                    "origin_idx": date_to_idx.get(archived.get("origin_date") or ""),
+                    "launch_start_idx": date_to_idx.get(archived.get("launch_start_date") or ""),
+                    "launch_end_idx": date_to_idx.get(archived.get("launch_end_date") or ""),
+                    "buy_idx": date_to_idx.get(bd),
+                }
+            for cur_bp in sel_analysis.all_b_points:
+                merged_bp[cur_bp["buy_date"]] = cur_bp
+            b_point_history = sorted(merged_bp.values(), key=lambda x: x["buy_date"], reverse=True)
+
+            bench_df = None
+            if req.source == "live":
+                try:
+                    _, bench_code = get_board_and_benchmark(sel_code, sel_name)
+                    cached_bench = _tencent_provider._read_cache(f"idx_{bench_code.lower()}_45")
+                    if isinstance(cached_bench, list) and cached_bench:
+                        bench_df = pd.DataFrame(cached_bench)
+                except Exception:
+                    bench_df = None
+            anomaly = evaluate_stock_anomaly(sel_df, bench_df, symbol=sel_code, name=sel_name)
+
+            sel_intraday = None
+            if req.include_intraday:
+                if req.source == "sample":
+                    b_idx = sel_analysis.signal.buy_idx if (sel_analysis.signal and sel_analysis.signal.buy_idx is not None) else None
+                    sel_intraday = _sample_provider.get_intraday(sel_code, bar_idx=b_idx)
+                else:
+                    try:
+                        intra_cand = _tencent_provider.get_intraday(sel_code)
+                        if intra_cand.get("ticks"):
+                            sel_intraday = intra_cand
+                    except Exception:
+                        sel_intraday = None
+
+            selected_payload = {
+                "symbol": sel_code,
+                "quote": sel_snap or {},
+                "last_bar": last_bar,
+                "bar_count": len(sel_enriched),
+                "analysis": sel_analysis.model_dump(),
+                "b_point_history": b_point_history,
+                "anomaly": anomaly.model_dump(),
+                "intraday": sel_intraday,
+            }
+
+    if to_archive:
+        try:
+            _accumulator_store.upsert_b_points(to_archive, source=req.source)
+        except Exception:
+            pass
+
+    archive_summary = _accumulator_store.get_b_point_history_summary(source=req.source)
+
+    return {
+        "source": req.source,
+        "updated_at": time.strftime("%H:%M:%S"),
+        "market_active": _tencent_provider._is_active_trading_session(),
+        "counts": counts if capped_items else None,
+        "b_point_archive_count": archive_summary["total"],
+        "items": tick_rows,
+        "selected": selected_payload,
     }
 
 

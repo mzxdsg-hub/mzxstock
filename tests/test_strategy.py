@@ -1317,15 +1317,129 @@ def test_sanxing_xincai_direct_3board_first_yin_and_leader_pool(tmp_path, monkey
     assert tp.get_consec_leader_reason_map()["603578"] == "光伏玻璃+低温玻璃"
 
 
+def test_broker_style_realtime_quote_ttl_kline_overlay_and_tick_api(tmp_path, monkeypatch):
+    """
+    Regression test for 太极股份 (002368) -4.92% stale intraday display & broker-style live synthesis:
+    1) Live quote TTL is 5s in market hours while historical/hot-list cache remains 10m (0 THS spam).
+    2) Tier-1 get_kline overlays fresh live quote onto today's cached bar during market hours.
+    3) POST /api/quotes/tick synthesizes live daily K-line bar + promotes intraday B-point + is rate-limit exempt.
+    """
+    import time
+    import pandas as pd
+    from mzxstock.data.tencent_provider import TencentProvider
+    from mzxstock.web import app as web_app
 
+    tp = TencentProvider(cache_dir=tmp_path / "live_tick_cache")
+    monkeypatch.setattr(tp, "_is_market_hours", lambda now_cst=None: True)
 
+    # 1. Tiered TTL isolation during market hours
+    now_ts = time.time()
+    assert tp._is_cache_fresh(now_ts - 3.0, intraday=True) is True
+    assert tp._is_cache_fresh(now_ts - 6.5, intraday=True) is False
+    assert tp._is_cache_fresh(now_ts - 22.0, intraday=True, ttl_seconds=30.0) is True
+    assert tp._is_cache_fresh(now_ts - 35.0, intraday=True, ttl_seconds=30.0) is False
+    assert tp._is_cache_fresh(now_ts - 500.0, intraday=False) is True  # 10m history/hot-list unaffected
 
+    # 2. Tier-1 cached K-line stuck at -4.92% gets overlaid by fresh <5s live quote (-6.41%) with 0 THS calls
+    stale_bars = [
+        {"date": "2026-12-21", "open": 18.0, "high": 18.5, "low": 17.8, "close": 18.20, "volume": 500000, "pct_chg": 1.1, "turnover_rate": 8.1},
+        {"date": "2026-12-22", "open": 18.3, "high": 19.2, "low": 18.2, "close": 19.02, "volume": 620000, "pct_chg": 4.51, "turnover_rate": 9.9},
+        {"date": "2026-12-23", "open": 18.5, "high": 18.6, "low": 18.05, "close": 18.08, "volume": 410000, "pct_chg": -4.92, "turnover_rate": 6.6},
+    ]
+    tp._write_cache("kline_ths_sz002368", stale_bars)
+    monkeypatch.setattr(
+        tp,
+        "get_realtime_quote",
+        lambda sym, bypass_cache=False: {
+            "symbol": "002368",
+            "name": "太极股份",
+            "date": "2026-12-23",
+            "time": "14:12:08",
+            "open": 18.50,
+            "high": 18.60,
+            "low": 17.65,
+            "close": 17.80,
+            "prev_close": 19.02,
+            "volume": 850000.0,
+            "pct_chg": -6.41,
+            "turnover_rate": 13.68,
+        },
+    )
+    monkeypatch.setattr(
+        tp,
+        "_get_kline_ths",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("Must not re-fetch THS history on Tier-1 hit")),
+    )
+    df_live = tp.get_kline("002368", days=30)
+    assert float(df_live.iloc[-1]["pct_chg"]) == -6.41
+    assert float(df_live.iloc[-1]["close"]) == 17.80
+    assert float(df_live.iloc[-1]["low"]) == 17.65
 
+    # 3. POST /api/quotes/tick synthesizes live daily bar & promotes intraday B-point when amplitude crosses 4%
+    base_rows = [
+        {"date": "2026-12-10", "open": 7.77, "high": 7.97, "low": 7.71, "close": 7.90, "volume": 67000, "pct_chg": 0.5, "turnover_rate": 3.0},
+        {"date": "2026-12-11", "open": 7.80, "high": 8.03, "low": 7.72, "close": 8.03, "volume": 84000, "pct_chg": 1.65, "turnover_rate": 3.5},
+        {"date": "2026-12-14", "open": 8.05, "high": 8.16, "low": 7.92, "close": 8.00, "volume": 70000, "pct_chg": -0.37, "turnover_rate": 3.1},
+        {"date": "2026-12-15", "open": 7.92, "high": 8.05, "low": 7.76, "close": 7.76, "volume": 113000, "pct_chg": -3.0, "turnover_rate": 4.2},
+        {"date": "2026-12-16", "open": 7.68, "high": 7.76, "low": 7.40, "close": 7.40, "volume": 162000, "pct_chg": -4.64, "turnover_rate": 5.5},
+        {"date": "2026-12-17", "open": 7.56, "high": 8.14, "low": 7.53, "close": 8.14, "volume": 177000, "pct_chg": 10.0, "turnover_rate": 6.1},
+        {"date": "2026-12-18", "open": 8.45, "high": 8.95, "low": 8.16, "close": 8.95, "volume": 500000, "pct_chg": 9.95, "turnover_rate": 14.2},
+        {"date": "2026-12-21", "open": 9.10, "high": 9.85, "low": 9.10, "close": 9.85, "volume": 520000, "pct_chg": 10.06, "turnover_rate": 15.0},
+        # Initially morning narrow dip (-1.2%, amp 1.8% < 4.0% -> not yet B-point)
+        {"date": "2026-12-22", "open": 9.80, "high": 9.86, "low": 9.68, "close": 9.73, "volume": 120000, "pct_chg": -1.22, "turnover_rate": 5.0},
+    ]
+    tp._write_cache("kline_ths_sh603578", base_rows)
+    monkeypatch.setattr(
+        tp,
+        "get_realtime_quotes_batch",
+        lambda syms, bypass_cache=False: {
+            "603578": {
+                "symbol": "603578",
+                "name": "三星新材",
+                "date": "2026-12-22",
+                "time": "10:36:15",
+                "open": 9.80,
+                "high": 10.12,
+                "low": 9.35,
+                "close": 9.42,
+                "prev_close": 9.85,
+                "volume": 315000.0,
+                "pct_chg": -4.37,
+                "turnover_rate": 12.8,
+                "float_mcap": 17.5,
+                "total_mcap": 17.5,
+            }
+        },
+    )
+    monkeypatch.setattr(web_app, "_tencent_provider", tp)
 
+    web_app._rate_buckets.clear()
+    monkeypatch.setenv("MZXSTOCK_RATE_LIMIT_PER_MIN", "3")
+    client = TestClient(app)
 
+    tick_req = {
+        "source": "live",
+        "items": [{"symbol": "603578", "name": "三星新材", "sector": "连板龙池·3连板"}],
+        "selected_symbol": "603578",
+        "selected_name": "三星新材",
+        "selected_sector": "连板龙池·3连板",
+        "include_intraday": False,
+    }
+    # Exempt from rate limit even across 6 rapid ticks under limit=3
+    last_resp = None
+    for _ in range(6):
+        r = client.post("/api/quotes/tick", json=tick_req)
+        assert r.status_code == 200
+        last_resp = r.json()
+    web_app._rate_buckets.clear()
 
-
-
-
-
-
+    assert last_resp["counts"]["BUY_SIGNAL"] == 1
+    assert last_resp["items"][0]["latest_pct_chg"] == -4.37
+    assert last_resp["items"][0]["status"] == "BUY_SIGNAL"
+    sel = last_resp["selected"]
+    assert sel["symbol"] == "603578"
+    assert sel["last_bar"]["close"] == 9.42
+    assert sel["last_bar"]["low"] == 9.35
+    assert sel["last_bar"]["pct_chg"] == -4.37
+    assert sel["last_bar"]["ma5"] > 0
+    assert sel["analysis"]["status"] == "BUY_SIGNAL"

@@ -241,9 +241,16 @@
     return `5日均换手 ${avgTr.toFixed(2)}% · 最新 ${trs[trs.length - 1].toFixed(2)}%（红柱=当日收涨 / 绿柱=收跌）`;
   }
 
+  function getMiniCacheTtlMs() {
+    if (typeof isActiveTradingSessionCst === "function" && isActiveTradingSessionCst()) {
+      return 30 * 1000;
+    }
+    return CACHE_TTL_MS;
+  }
+
   async function fetchMini(sym) {
     const hit = miniCache.get(sym);
-    if (hit && Date.now() - hit.ts < CACHE_TTL_MS) return hit.data;
+    if (hit && Date.now() - hit.ts < getMiniCacheTtlMs()) return hit.data;
     const res = await fetch(`/api/stock/${encodeURIComponent(sym)}/mini`);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();

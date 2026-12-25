@@ -3170,4 +3170,52 @@ tr.rank-changed {
   color: #fde68a;
 }
 
+/* Broker-style live intraday quote indicator & in-place red/green price tick pulse */
+.live-tick-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-family: var(--font-mono, "JetBrains Mono", monospace);
+  color: #6ee7b7;
+  background: rgba(16, 185, 129, 0.12);
+  border: 1px solid rgba(16, 185, 129, 0.32);
+  border-radius: 999px;
+  padding: 1px 8px;
+  margin-left: 4px;
+  vertical-align: middle;
+}
 
+.live-tick-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #10b981;
+  box-shadow: 0 0 6px rgba(16, 185, 129, 0.85);
+  animation: liveDotPulse 1.8s ease-in-out infinite;
+}
+
+@keyframes liveDotPulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.82); }
+}
+
+@keyframes quoteFlashUp {
+  0% { background-color: rgba(239, 68, 68, 0.34); }
+  100% { background-color: transparent; }
+}
+
+@keyframes quoteFlashDown {
+  0% { background-color: rgba(16, 185, 129, 0.34); }
+  100% { background-color: transparent; }
+}
+
+.quote-flash-up {
+  animation: quoteFlashUp 0.68s ease-out;
+  border-radius: 4px;
+}
+
+.quote-flash-down {
+  animation: quoteFlashDown 0.68s ease-out;
+  border-radius: 4px;
+}

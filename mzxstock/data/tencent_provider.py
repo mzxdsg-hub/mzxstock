@@ -72,12 +72,21 @@ class TencentProvider:
 
     @staticmethod
     def _is_market_hours(now_cst: Optional[datetime] = None) -> bool:
-        """Return True during A-share trading window (Mon-Fri 09:20-15:10 CST)."""
+        """Return True during A-share trading window (Mon-Fri 09:15-15:10 CST)."""
         now = now_cst or datetime.now(_CST)
         if now.weekday() >= 5:
             return False
         hhmm = now.hour * 100 + now.minute
-        return 920 <= hhmm <= 1510
+        return 915 <= hhmm <= 1510
+
+    @staticmethod
+    def _is_active_trading_session(now_cst: Optional[datetime] = None) -> bool:
+        """Return True during active A-share auction/continuous sessions (pauses at 11:34-12:57 lunch break)."""
+        now = now_cst or datetime.now(_CST)
+        if now.weekday() >= 5:
+            return False
+        hhmm = now.hour * 100 + now.minute
+        return (915 <= hhmm <= 1133) or (1258 <= hhmm <= 1506)
 
     @classmethod
     def _last_market_close_ts(cls, now_cst: Optional[datetime] = None) -> float:
@@ -96,11 +105,21 @@ class TencentProvider:
                 return close_dt.timestamp()
         return (now - timedelta(hours=18)).timestamp()
 
-    def _is_cache_fresh(self, cached_ts: float, intraday: bool = False) -> bool:
-        """Check whether a cache timestamp is still valid under 10-min trading / post-close lock policy."""
+    def _is_cache_fresh(
+        self,
+        cached_ts: float,
+        intraday: bool = False,
+        ttl_seconds: Optional[float] = None,
+    ) -> bool:
+        """Check cache validity: 5s for live quotes, custom ttl_seconds, 10m for historical/hot-lists, locked after close."""
         now_ts = time.time()
         if self._is_market_hours():
-            ttl_sec = self.cache_ttl_minutes * 60.0
+            if ttl_seconds is not None:
+                ttl_sec = float(ttl_seconds)
+            elif intraday:
+                ttl_sec = 5.0
+            else:
+                ttl_sec = self.cache_ttl_minutes * 60.0
             return (now_ts - cached_ts) <= ttl_sec
         # Outside market hours: once fetched after the latest market close, keep locked (up to 18h)
         last_close = self._last_market_close_ts()
@@ -109,6 +128,8 @@ class TencentProvider:
     def _effective_ttl(self, intraday: bool = False) -> timedelta:
         if not self._is_market_hours():
             return timedelta(hours=12)
+        if intraday:
+            return timedelta(seconds=5)
         return timedelta(minutes=self.cache_ttl_minutes)
 
     @staticmethod
@@ -137,12 +158,17 @@ class TencentProvider:
         safe = "".join(c if c.isalnum() or c in ("_", "-") else "_" for c in key)
         return self.cache_dir / f"tx_{safe}.json"
 
-    def _read_cache(self, key: str, intraday: bool = False) -> Optional[dict | list]:
+    def _read_cache(
+        self,
+        key: str,
+        intraday: bool = False,
+        ttl_seconds: Optional[float] = None,
+    ) -> Optional[dict | list]:
         with self._mem_lock:
             mem = self._mem_cache.get(key)
             if mem is not None:
                 ts, payload = mem
-                if self._is_cache_fresh(ts, intraday=intraday):
+                if self._is_cache_fresh(ts, intraday=intraday, ttl_seconds=ttl_seconds):
                     return payload
                 self._mem_cache.pop(key, None)
 
@@ -150,7 +176,7 @@ class TencentProvider:
         if not p.exists():
             return None
         mtime_ts = p.stat().st_mtime
-        if not self._is_cache_fresh(mtime_ts, intraday=intraday):
+        if not self._is_cache_fresh(mtime_ts, intraday=intraday, ttl_seconds=ttl_seconds):
             return None
         try:
             payload = json.loads(p.read_text(encoding="utf-8"))
@@ -510,13 +536,14 @@ class TencentProvider:
             "total_mcap": round(_f(45), 2),
         }
 
-    def get_realtime_quote(self, symbol: str) -> dict:
+    def get_realtime_quote(self, symbol: str, *, bypass_cache: bool = False) -> dict:
         """Fetch real-time snapshot (name, OHLCV, pct_chg, turnover_rate, float/total mcap) via qt.gtimg.cn."""
         tx_code = self._to_tx_code(symbol)
         cache_key = f"qt_{tx_code}"
-        cached = self._read_cache(cache_key, intraday=True)
-        if isinstance(cached, dict) and cached.get("symbol"):
-            return cached
+        if not bypass_cache:
+            cached = self._read_cache(cache_key, intraday=True)
+            if isinstance(cached, dict) and cached.get("symbol"):
+                return cached
 
         r = self._gentle_get(f"https://qt.gtimg.cn/q={tx_code}", timeout=6)
         text = r.text
@@ -771,6 +798,36 @@ class TencentProvider:
         df["pct_chg"] = (df["close"].pct_change().fillna(0.0) * 100.0).round(2)
         return df.tail(days).reset_index(drop=True)
 
+    def get_local_kline_with_quote(
+        self, symbol: str, days: int = 90, snap: Optional[dict] = None
+    ) -> pd.DataFrame:
+        """
+        Zero-upstream-history synthesis: read cached/persisted historical bars from local memory or SQLite
+        and overlay the latest real-time quote snapshot onto today's bar (0 Tonghuashun K-line requests).
+        """
+        code = self._clean_symbol(symbol)
+        tx_code = self._to_tx_code(code)
+        fetch_days = max(days, 90)
+        cache_key = f"kline_ths_{tx_code}"
+
+        base_df = pd.DataFrame()
+        cached = self._read_cache(cache_key)
+        if isinstance(cached, list) and len(cached) >= 3:
+            base_df = pd.DataFrame(cached)
+        else:
+            try:
+                base_df = self.history_store.get_final_bars(code, limit=fetch_days)
+            except Exception:
+                base_df = pd.DataFrame()
+
+        if base_df.empty:
+            return base_df
+
+        quote = snap if snap is not None else self.get_realtime_quote(code)
+        if quote:
+            base_df = self._overlay_live_quote_on_df(base_df, quote)
+        return base_df.tail(days).reset_index(drop=True)
+
     def get_kline(self, symbol: str, days: int = 60) -> pd.DataFrame:
         """
         Fetch daily OHLCV K-line with 3-tier caching:
@@ -783,10 +840,18 @@ class TencentProvider:
         fetch_days = max(days, 90)
         cache_key = f"kline_ths_{tx_code}"
 
-        # Tier 1: Hot memory/disk cache (fresh within 10-min trading slot or locked after close)
+        # Tier 1: Hot memory/disk cache (historical bars locked 10-min/post-close; live today bar overlaid in market hours)
         cached = self._read_cache(cache_key)
         if isinstance(cached, list) and len(cached) >= min(days, 3):
-            return pd.DataFrame(cached).tail(days).reset_index(drop=True)
+            df_cached = pd.DataFrame(cached)
+            if self._is_market_hours():
+                try:
+                    snap = self.get_realtime_quote(code)
+                    if snap:
+                        df_cached = self._overlay_live_quote_on_df(df_cached, snap)
+                except Exception:
+                    pass
+            return df_cached.tail(days).reset_index(drop=True)
 
         # Tier 2: Persistent SQLite closed bars + single live quote overlay
         try:
@@ -1119,7 +1184,7 @@ class TencentProvider:
         code = self._clean_symbol(symbol)
         tx_code = self._to_tx_code(code)
         cache_key = f"intraday_ths_{tx_code}"
-        cached = self._read_cache(cache_key, intraday=True)
+        cached = self._read_cache(cache_key, intraday=True, ttl_seconds=30.0)
         if isinstance(cached, dict) and cached.get("ticks"):
             return cached
 
@@ -1326,7 +1391,7 @@ class TencentProvider:
         """Fetch top-N hot industries (hy2) or concepts (gn) sorted by real-time pct_chg, with pct_yest/pct_3d/pct_5d."""
         btype = "gn" if board_type == "gn" else "hy2"
         cache_key = f"sector_rank_v2_{btype}_{count}"
-        cached = self._read_cache(cache_key, intraday=True)
+        cached = self._read_cache(cache_key, intraday=True, ttl_seconds=60.0)
         if isinstance(cached, list) and cached:
             return cached
 
@@ -1467,7 +1532,7 @@ class TencentProvider:
     def get_sector_constituents(self, board_code: str, count: int = 50) -> list[dict]:
         """Fetch constituent stocks of a Tencent sector/concept board."""
         cache_key = f"sector_stocks_{board_code}_{count}"
-        cached = self._read_cache(cache_key, intraday=True)
+        cached = self._read_cache(cache_key, intraday=True, ttl_seconds=60.0)
         if isinstance(cached, list) and cached:
             return cached
 
